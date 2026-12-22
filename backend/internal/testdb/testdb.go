@@ -55,14 +55,21 @@ func WaitForLocks(t testing.TB, db *pgxpool.Pool, n int) {
 	t.Helper()
 	waiting := 0
 	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		if err := db.QueryRow(context.Background(), `
-			SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
-		`).Scan(&waiting); err != nil {
-			t.Fatalf("read activity: %v", err)
-		}
-		if waiting >= n {
+		if waiting = Waiting(t, db); waiting >= n {
 			return
 		}
 	}
 	t.Fatalf("%d of %d transactions wait for a lock: they do not see each other", waiting, n)
+}
+
+// Waiting counts the connections of the test database that wait for a lock.
+func Waiting(t testing.TB, db *pgxpool.Pool) int {
+	t.Helper()
+	var waiting int
+	if err := db.QueryRow(context.Background(), `
+		SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+	`).Scan(&waiting); err != nil {
+		t.Fatalf("read activity: %v", err)
+	}
+	return waiting
 }

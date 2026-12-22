@@ -193,6 +193,8 @@ When `device_trust_enabled = true`, the server validates the client's reported O
 
 The authorize endpoint checks a request once and keeps it in Redis for 10 minutes. The consent page only receives its ID, and the consent call can approve or deny exactly that request: the redirect address, scopes, PKCE challenge, nonce and state come from the stored request. It must come from the same user, signed in at least as recently as when the request was checked, and works once.
 
+Known limit: when the browser loses the answer to an approval after the server stored the code, sending the approval again returns `invalid_authorization_request`. The user starts again at the client. Nothing is lost: the unused code expires, and no access was granted. The server does not keep the answer for a second try, because every stored answer is one more place from which a code could be taken.
+
 When a client asks for a new sign-in (`prompt=login` or `max_age`), the server also remembers when it sent the user to the login page. Only a sign-in after that moment completes the request, once. Nothing in the address can replace it.
 
 A client without a stored secret is public and must use PKCE, whatever secret it sends. Codes are only sent to registered addresses that follow the [redirect URI rules](api.md#admin--oidc-clients), also when the address was registered before the rules existed.

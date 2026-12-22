@@ -89,8 +89,7 @@ func (s *AuthRequestStore) Peek(ctx context.Context, id string) (*AuthRequest, e
 // is repeated because its reply was lost. SET comes first: Redis does not undo a
 // script that fails halfway, and the request must survive a code that could not be
 // stored. When the browser loses the answer after both, the user starts again at
-// the client; the code is not kept for a second answer, because whoever repeats
-// the request would then receive it too.
+// the client (a known limit, see docs/security-model.md).
 var answerWithCode = redis.NewScript(`
 if redis.call('EXISTS', KEYS[1]) == 0 and redis.call('EXISTS', KEYS[2]) == 0 then
 	return 0

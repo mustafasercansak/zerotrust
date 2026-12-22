@@ -26,6 +26,14 @@ func HoldGenerationAlone(ctx context.Context, tx pgx.Tx, userID string, generati
 	return holdGeneration(ctx, tx, userID, generation, "FOR NO KEY UPDATE")
 }
 
+// HoldAlone lets transactions that change several sessions of one user take turns,
+// whatever the user's generation is. Without it two of them can lock the same
+// sessions in a different order and block each other.
+func HoldAlone(ctx context.Context, tx pgx.Tx, userID string) error {
+	_, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID)
+	return err
+}
+
 func holdGeneration(ctx context.Context, tx pgx.Tx, userID string, generation int64, lock string) error {
 	var one int
 	err := tx.QueryRow(ctx, `

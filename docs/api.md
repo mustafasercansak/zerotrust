@@ -358,6 +358,8 @@ Called by the frontend after the user approves or denies the authorization reque
 
 **Error codes:** `invalid_authorization_request` (400, unknown, expired or already answered request, or it belongs to another user or an older sign-in), `mfa_unavailable` (503, the user's second factors could not be read), `unauthorized`, `invalid_token`, `user_inactive` (401), `ip_not_allowed`, `country_not_allowed`, `device_not_allowed` (403), `mfa_required` (403, the user has a second factor and no recent proof). A user with a second factor also needs the `refresh_token` cookie of an active session, otherwise the answer is `unauthorized` (401).
 
+A request can be answered once. If the response is lost, start again at the client (see [security-model.md](security-model.md#oidc-authorization-requests)).
+
 ---
 
 ## User Profile Endpoints (authenticated)

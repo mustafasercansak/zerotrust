@@ -429,6 +429,104 @@ func TestRotateSession_SignOutDuringTheRotation(t *testing.T) {
 	}
 }
 
+// A login that ends the user's other sessions meets another change of several
+// sessions. The login has locked the session of its device and waits for the
+// current one; the other change reaches the sessions in the opposite order.
+func TestCreate_DoesNotBlockWithOtherChangesOfSeveralSessions(t *testing.T) {
+	for name, change := range map[string]func(e *raceEnv, currentHash string) error{
+		"sign out the others": func(e *raceEnv, currentHash string) error {
+			return e.sessions.RevokeOtherSessions(e.ctx, e.user.ID, currentHash)
+		},
+		"end abandoned logins": func(e *raceEnv, _ string) error {
+			_, err := e.sessions.RevokeStaleInitialSessions(e.ctx)
+			return err
+		},
+		"delete old sessions": func(e *raceEnv, _ string) error {
+			_, err := e.sessions.DeleteExpired(e.ctx)
+			return err
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newRaceEnv(t, false)
+			login := func(userAgent string) auth.NewSession {
+				return testLogin(e.user.ID, hashRefreshToken(uuid.NewString()), "127.0.0.1", userAgent, nil, time.Now().Add(time.Hour))
+			}
+			current, another, device := login("current"), login("another"), login("device")
+			for _, s := range []auth.NewSession{current, another, device} {
+				if err := e.sessions.Create(e.ctx, s); err != nil {
+					t.Fatalf("create: %v", err)
+				}
+			}
+			// Old enough for both clean-ups, except the current session.
+			if _, err := e.db.Exec(e.ctx, `
+				UPDATE sessions SET created_at = now() - interval '8 minutes' WHERE user_id = $1 AND refresh_token_hash <> $2
+			`, e.user.ID, current.TokenHash); err != nil {
+				t.Fatal(err)
+			}
+			hold, err := e.db.Begin(e.ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hold.Rollback(e.ctx) //nolint:errcheck
+			if _, err := hold.Exec(e.ctx, `SELECT 1 FROM sessions WHERE refresh_token_hash = $1 FOR UPDATE`, current.TokenHash); err != nil {
+				t.Fatal(err)
+			}
+
+			created, changed := make(chan error, 1), make(chan error, 1)
+			next := login("device")
+			next.MaxSessions = 1
+			go func() { created <- e.sessions.Create(e.ctx, next) }()
+			testdb.WaitForLocks(t, e.db, 1)
+			go func() { changed <- change(e, current.TokenHash) }()
+			// The other change now waits as well, or it did not have to.
+			for deadline := time.Now().Add(10 * time.Second); len(changed) == 0 && testdb.Waiting(t, e.db) < 2; time.Sleep(5 * time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the other change neither waits nor ends")
+				}
+			}
+			if err := hold.Commit(e.ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-created; err != nil {
+				t.Errorf("login: %v", err)
+			}
+			if err := <-changed; err != nil {
+				t.Errorf("other change: %v", err)
+			}
+		})
+	}
+}
+
+// "Sign out the others" waits for a refresh of the session that asks for it and
+// must still recognise that session under its new hash.
+func TestRevokeOtherSessions_KeepsASessionThatWasJustRefreshed(t *testing.T) {
+	e := newRaceEnv(t, false)
+	oldHash, newHash, otherHash := hashRefreshToken(uuid.NewString()), hashRefreshToken(uuid.NewString()), hashRefreshToken(uuid.NewString())
+	for hash, userAgent := range map[string]string{oldHash: "ua", otherHash: "another"} {
+		if err := e.sessions.Create(e.ctx, testLogin(e.user.ID, hash, "127.0.0.1", userAgent, nil, time.Now().Add(time.Hour))); err != nil {
+			t.Fatalf("create: %v", err)
+		}
+	}
+	revoked := make(chan error, 1)
+	err := e.sessions.RotateSession(e.ctx, oldHash, func(auth.StoredSession) (string, string, string, map[string]string, error) {
+		go func() { revoked <- e.sessions.RevokeOtherSessions(e.ctx, e.user.ID, oldHash) }()
+		testdb.WaitForLocks(t, e.db, 1)
+		return newHash, "127.0.0.1", "ua", nil, nil
+	})
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if err := <-revoked; err != nil {
+		t.Fatalf("sign out the others: %v", err)
+	}
+	if _, err := e.sessions.FindUserIDByHash(e.ctx, newHash); err != nil {
+		t.Errorf("own session: %v", err)
+	}
+	if _, err := e.sessions.FindUserIDByHash(e.ctx, otherHash); !errors.Is(err, session.ErrNotFound) {
+		t.Errorf("other session: err=%v want ErrNotFound", err)
+	}
+}
+
 // A passkey registration that began before the reset is stored after it.
 func TestPasskeyInsert_WaitsForARunningSignOut(t *testing.T) {
 	e := newRaceEnv(t, false)

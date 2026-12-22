@@ -352,18 +352,35 @@ func (r *Repository) revokeGeneration(ctx context.Context, userID string) error 
 
 // RevokeOtherSessions revokes every active session for userID EXCEPT the one
 // identified by currentHash. Used for "sign out all other devices".
+// The session is recognised by its login: a refresh that finished while this
+// waited for the user row has given it another hash.
 func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, currentHash string) error {
-	tag, err := r.db.Exec(ctx, `
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if err := user.HoldAlone(ctx, tx, userID); err != nil {
+		return err
+	}
+	tag, err := tx.Exec(ctx, `
 		UPDATE sessions SET is_revoked = true, last_used_at = now(), revoked_reason = 'revoke_others'
 		WHERE user_id = $1
 		  AND is_revoked = false
 		  AND expires_at > now()
 		  AND refresh_token_hash != $2
+		  AND login_id IS DISTINCT FROM (SELECT login_id FROM sessions WHERE refresh_token_hash = $2)
 	`, userID, currentHash)
-	if err == nil && tag.RowsAffected() > 0 {
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	if tag.RowsAffected() > 0 {
 		r.hub.BroadcastRevokedOthers(userID, currentHash)
 	}
-	return err
+	return nil
 }
 
 // SessionInfo is the read model for session listing (no token hash exposed).
@@ -487,14 +504,21 @@ const staleInitialCutoffSQL = "90 seconds"
 // For each revoked session BroadcastRevoked is called so any still-open SSE
 // connection is notified; other sessions for the same user see a "change" event
 // (via the SSE handler fall-through) and can update their session list.
+// It spans users, so it cannot take turns with their other changes. Instead it
+// never waits: a session that is locked right now is left to the next run.
 func (r *Repository) RevokeStaleInitialSessions(ctx context.Context) (int64, error) {
 	rows, err := r.db.Query(ctx, `
+		WITH stale AS MATERIALIZED (
+			SELECT id FROM sessions
+			WHERE is_revoked = false
+			  AND expires_at > now()
+			  AND last_used_at IS NULL
+			  AND created_at < now() - $1::interval
+			  AND created_at > now() - interval '10 minutes'
+			FOR UPDATE SKIP LOCKED
+		)
 		UPDATE sessions SET is_revoked = true, last_used_at = now(), revoked_reason = 'stale_initial'
-		WHERE is_revoked = false
-		  AND expires_at > now()
-		  AND last_used_at IS NULL
-		  AND created_at < now() - $1::interval
-		  AND created_at > now() - interval '10 minutes'
+		WHERE id IN (SELECT id FROM stale)
 		RETURNING user_id, refresh_token_hash
 	`, staleInitialCutoffSQL)
 	if err != nil {
@@ -516,13 +540,18 @@ func (r *Repository) RevokeStaleInitialSessions(ctx context.Context) (int64, err
 	return count, rows.Err()
 }
 
-// DeleteExpired removes all expired and revoked sessions. Run periodically.
+// DeleteExpired removes all expired and revoked sessions. Run periodically: like
+// RevokeStaleInitialSessions it leaves locked sessions to the next run.
 func (r *Repository) DeleteExpired(ctx context.Context) (int64, error) {
 	tag, err := r.db.Exec(ctx, `
-		DELETE FROM sessions
-		WHERE expires_at < now()
-		   OR is_revoked = true
-		   OR COALESCE(last_used_at, created_at) <= now() - $1::interval
+		WITH ended AS MATERIALIZED (
+			SELECT id FROM sessions
+			WHERE expires_at < now()
+			   OR is_revoked = true
+			   OR COALESCE(last_used_at, created_at) <= now() - $1::interval
+			FOR UPDATE SKIP LOCKED
+		)
+		DELETE FROM sessions WHERE id IN (SELECT id FROM ended)
 	`, r.activeWindow(ctx))
 	if err != nil {
 		return 0, err

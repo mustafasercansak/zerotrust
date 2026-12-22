@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -147,6 +148,7 @@ func TestDeployment_KeyIsReadableForTheServiceUserOnly(t *testing.T) {
 	if err := os.WriteFile(key, []byte("key"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	addOldReader(t, key)
 	for round := 0; round < 2; round++ { // a second run must not change anything
 		if out, err := exec.Command("bash", grantKeyAccess, key).CombinedOutput(); err != nil {
 			t.Fatalf("%v: %s", err, out)
@@ -161,6 +163,73 @@ func TestDeployment_KeyIsReadableForTheServiceUserOnly(t *testing.T) {
 	}
 	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
 		t.Errorf("directory: %v err=%v want 0700", info.Mode(), err)
+	}
+}
+
+// addOldReader leaves the kind of access control list that the script must not let
+// come back to life: a further reader, and a file group without access.
+func addOldReader(t *testing.T, key string) {
+	t.Helper()
+	if out, err := exec.Command("setfacl", "-m", "u:12345:r,g::---", key).CombinedOutput(); err != nil {
+		t.Skipf("no access control lists here: %s", out)
+	}
+}
+
+// Without setfacl the script uses the file group, but only on a file without an
+// access control list: "chmod 640" would open its old entries again.
+func TestDeployment_KeyAccessWithoutSetfacl(t *testing.T) {
+	path := t.TempDir()
+	for _, tool := range []string{"bash", "setfacl", "getfacl", "chgrp", "chmod", "cut", "dirname", "grep", "ls"} {
+		found, err := exec.LookPath(tool)
+		if err != nil || runtime.GOOS != "linux" {
+			t.Skipf("needs %s on Linux", tool)
+		}
+		if tool != "setfacl" && tool != "getfacl" {
+			if err := os.Symlink(found, filepath.Join(path, tool)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if out, err := exec.Command("ls", "--version").Output(); err != nil || !strings.Contains(string(out), "GNU coreutils") {
+		t.Skip("needs the ls of GNU coreutils")
+	}
+	for name, tc := range map[string]struct {
+		oldReader bool
+		wantMode  os.FileMode
+		wantACL   string
+	}{
+		"plain file":              {false, 0o640, "user::rw-\ngroup::r--\nother::---"},
+		"old access control list": {true, 0o600, "user::rw-\nuser:12345:r--\t#effective:---\ngroup::---\nmask::---\nother::---"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			key := filepath.Join(t.TempDir(), "jwt_primary.pem")
+			if err := os.WriteFile(key, []byte("key"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tc.oldReader {
+				addOldReader(t, key)
+			}
+			// The own group stands for that of the backend: setting it needs no root.
+			cmd := exec.Command("bash", grantKeyAccess, key)
+			cmd.Env = []string{"PATH=" + path, "KEY_READER_GID=" + strconv.Itoa(os.Getgid())}
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v: %s", err, out)
+			}
+			if warned := strings.Contains(string(out), "WARNING"); warned != tc.oldReader {
+				t.Errorf("output: %s", out)
+			}
+			if info, err := os.Stat(key); err != nil || info.Mode().Perm() != tc.wantMode {
+				t.Errorf("mode=%v err=%v want %v", info.Mode(), err, tc.wantMode)
+			}
+			acl, err := exec.Command("getfacl", "-cnp", key).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := regexp.MustCompile(`\t+`).ReplaceAllString(strings.TrimSpace(string(acl)), "\t"); got != tc.wantACL {
+				t.Errorf("access control list\n%s\nwant\n%s", got, tc.wantACL)
+			}
+		})
 	}
 }
 

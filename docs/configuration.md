@@ -67,21 +67,27 @@ openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out secrets/jwt_pr
 bash infra/scripts/grant-key-access.sh
 ```
 
-Compose mounts the key with its owner and permissions, and the backend runs as the unprivileged user 10001. `grant-key-access.sh` leaves the file with its owner (mode 600) and gives user ID 10001 read access through an access control list. This needs the `setfacl` command (package `acl`) but no root rights. Without `setfacl` it falls back to group 10001 with mode 640; an unprivileged user may not set that group, and then the script prints the `sudo` command for it.
+Compose mounts the key with its owner and permissions, and the backend runs as the unprivileged user 10001. `grant-key-access.sh` leaves the file with its owner and replaces any access control list on it with one that lets only user ID 10001 read the key. This needs the `setfacl` command (package `acl`) but no root rights. `ls -l` then shows `-rw-r-----+`: with an access control list the middle part is the mask, not the rights of the file group, which has none. `getfacl secrets/jwt_primary.pem` shows the real rights.
+
+Without `setfacl` the script falls back to group 10001 with mode 640. An unprivileged user may not set that group, and then the script prints the `sudo` command for it. It does not use the group when the file already has an access control list, or when it cannot tell, because mode 640 would let old entries of the list read the key again. The key then stays closed and the script asks for the package `acl`.
 
 `make secrets` and `make jwt-key` run the script, `make jwt-key` also for a key that exists already. Run it again after every change of the permissions: a later `chmod 600` switches the access control list off, and the backend then stops with `JWT key load failed: ... permission denied`.
 
-When Docker maps user IDs, the user of the container has another ID on the host. Name it with `KEY_READER_ID`:
+When Docker maps user IDs, the user of the container has another ID on the host. Name it with `KEY_READER_ID`. The group is mapped on its own, through `/etc/subgid`; `KEY_READER_GID` names it and is only used without `setfacl`. When it is not set, the script takes the value of `KEY_READER_ID`.
 
-| Docker setup | `KEY_READER_ID` |
-|---|---|
-| Default (rootful, no user namespaces) | `10001`, the default |
-| Rootless | first ID of the user in `/etc/subuid` + 10000, for example `110000` for `100000:65536` |
-| `userns-remap` | first ID of the remap user in `/etc/subuid` + 10001, for example `110001` |
+| Docker setup | `KEY_READER_ID` | `KEY_READER_GID` |
+|---|---|---|
+| Default (rootful, no user namespaces) | `10001`, the default | `10001`, the default |
+| Rootless | first ID of the user in `/etc/subuid` + 10000 | first ID of the user in `/etc/subgid` + 10000 |
+| `userns-remap` | first ID of the remap user in `/etc/subuid` + 10001 | first ID of the remap group in `/etc/subgid` + 10001 |
+
+For example, rootless with `100000:65536` in `/etc/subuid` and `200000:65536` in `/etc/subgid`:
 
 ```bash
-KEY_READER_ID=110000 bash infra/scripts/grant-key-access.sh
+KEY_READER_ID=110000 KEY_READER_GID=210000 bash infra/scripts/grant-key-access.sh
 ```
+
+The values for rootless and `userns-remap` follow from how Docker maps IDs; they have not been tried on such an installation.
 
 ---
 
