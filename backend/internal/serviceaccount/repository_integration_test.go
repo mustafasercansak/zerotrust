@@ -3,6 +3,9 @@ package serviceaccount
 import (
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 
@@ -108,9 +111,12 @@ func TestSARepository_Update(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	updated, err := repo.Update(ctx, sa.ID, "updated-sa", []string{"tokens:validate"}, nil, true, nil)
+	before, updated, err := repo.Update(ctx, sa.ID, "updated-sa", []string{"tokens:validate"}, nil, true, nil)
 	if err != nil {
 		t.Fatalf("Update: %v", err)
+	}
+	if before.Name != "update-sa" || !reflect.DeepEqual(before.Scopes, []string{"users:read"}) {
+		t.Errorf("before=%+v want the replaced account", before)
 	}
 	if updated.Name != "updated-sa" {
 		t.Fatalf("name=%q want=updated-sa", updated.Name)
@@ -119,9 +125,43 @@ func TestSARepository_Update(t *testing.T) {
 		t.Fatalf("scopes=%v want=[tokens:validate]", updated.Scopes)
 	}
 
-	_, err = repo.Update(ctx, "00000000-0000-0000-0000-000000000000", "x", nil, nil, true, nil)
+	_, _, err = repo.Update(ctx, "00000000-0000-0000-0000-000000000000", "x", nil, nil, true, nil)
 	if err != ErrNotFound {
 		t.Fatalf("missing id: want ErrNotFound, got %v", err)
+	}
+}
+
+// The audit log chains the changes: what one replaced is what another one stored.
+func TestSARepository_ConcurrentUpdatesReportWhatTheyReplaced(t *testing.T) {
+	repo, pool, ctx := setupSARepo(t)
+	defer pool.Close()
+	sa, _, err := repo.Create(ctx, "name-0", "", nil, nil, false)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	const changes = 8
+	replaced := make(chan string, changes)
+	var wg sync.WaitGroup
+	for i := 1; i <= changes; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			before, _, err := repo.Update(ctx, sa.ID, fmt.Sprintf("name-%d", i), nil, nil, true, nil)
+			if err != nil {
+				t.Errorf("Update %d: %v", i, err)
+				return
+			}
+			replaced <- before.Name
+		}()
+	}
+	wg.Wait()
+	close(replaced)
+	seen := map[string]bool{}
+	for name := range replaced {
+		if seen[name] {
+			t.Errorf("two changes claim to have replaced %q", name)
+		}
+		seen[name] = true
 	}
 }
 
@@ -134,7 +174,7 @@ func TestSARepository_SetActive(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	if err := repo.SetActive(ctx, sa.ID, false); err != nil {
+	if before, err := repo.SetActive(ctx, sa.ID, false); err != nil || !before {
 		t.Fatalf("SetActive false: %v", err)
 	}
 	found, _ := repo.FindByClientID(ctx, sa.ClientID)
@@ -142,11 +182,11 @@ func TestSARepository_SetActive(t *testing.T) {
 		t.Fatal("expected is_active=false after deactivation")
 	}
 
-	if err := repo.SetActive(ctx, sa.ID, true); err != nil {
+	if before, err := repo.SetActive(ctx, sa.ID, true); err != nil || before {
 		t.Fatalf("SetActive true: %v", err)
 	}
 
-	if err := repo.SetActive(ctx, "00000000-0000-0000-0000-000000000000", false); err != ErrNotFound {
+	if _, err := repo.SetActive(ctx, "00000000-0000-0000-0000-000000000000", false); err != ErrNotFound {
 		t.Fatalf("missing id: want ErrNotFound, got %v", err)
 	}
 }
@@ -160,11 +200,11 @@ func TestSARepository_Revoke(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	if err := repo.Revoke(ctx, sa.ID); err != nil {
+	if deleted, err := repo.Revoke(ctx, sa.ID); err != nil || deleted.Name != "revoke-sa" {
 		t.Fatalf("Revoke: %v", err)
 	}
 
-	if err := repo.Revoke(ctx, "00000000-0000-0000-0000-000000000000"); err != ErrNotFound {
+	if _, err := repo.Revoke(ctx, "00000000-0000-0000-0000-000000000000"); err != ErrNotFound {
 		t.Fatalf("missing id: want ErrNotFound, got %v", err)
 	}
 }
@@ -274,17 +314,17 @@ func TestSARepository_DPoPRequired(t *testing.T) {
 		t.Error("Create lost dpop_required")
 	}
 	// nil keeps the value, false switches it off.
-	updated, err := repo.Update(ctx, sa.ID, "dpop-sa", nil, nil, true, nil)
+	_, updated, err := repo.Update(ctx, sa.ID, "dpop-sa", nil, nil, true, nil)
 	if err != nil || !updated.DPoPRequired {
 		t.Errorf("Update without a value: %+v, %v", updated, err)
 	}
 	off := false
-	if _, err := repo.Update(ctx, sa.ID, "dpop-sa", nil, nil, true, &off); err != nil {
+	if _, _, err := repo.Update(ctx, sa.ID, "dpop-sa", nil, nil, true, &off); err != nil {
 		t.Fatalf("Update: %v", err)
 	}
-	got, err := repo.Get(ctx, sa.ID)
+	got, err := repo.FindByClientID(ctx, sa.ClientID)
 	if err != nil || got.DPoPRequired || got.Name != "dpop-sa" {
-		t.Errorf("Get: %+v, %v", got, err)
+		t.Errorf("FindByClientID: %+v, %v", got, err)
 	}
 }
 

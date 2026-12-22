@@ -127,11 +127,12 @@ type fakeServiceAccountService struct {
 	current         *ServiceAccount
 }
 
-func (s *fakeServiceAccountService) Get(context.Context, string) (*ServiceAccount, error) {
+// before is what the store reports a change replaced.
+func (s *fakeServiceAccountService) before() *ServiceAccount {
 	if s.current == nil {
-		return nil, ErrNotFound
+		return &ServiceAccount{}
 	}
-	return s.current, nil
+	return s.current
 }
 
 func (s *fakeServiceAccountService) Create(ctx context.Context, name, createdBy string, caller *auth.Claims, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error) {
@@ -144,16 +145,16 @@ func (s *fakeServiceAccountService) Create(ctx context.Context, name, createdBy 
 	return &ServiceAccount{ID: "sa1", Name: name, ClientID: "svc_1", IsActive: true, Scopes: scopes, CreatedAt: time.Now(), DPoPRequired: dpopRequired}, "secret", nil
 }
 
-func (s *fakeServiceAccountService) Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error) {
+func (s *fakeServiceAccountService) Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, *ServiceAccount, error) {
 	s.updatedID = id
 	s.updatedName = name
 	s.updatedScopes = scopes
 	s.updatedActive = active
 	s.updatedExpiry = expiresAt
 	if s.updateErr != nil {
-		return nil, s.updateErr
+		return nil, nil, s.updateErr
 	}
-	return &ServiceAccount{ID: id, Name: name, ClientID: "svc_1", IsActive: active, Scopes: scopes, CreatedAt: time.Now(), DPoPRequired: dpopRequired != nil && *dpopRequired}, nil
+	return s.before(), &ServiceAccount{ID: id, Name: name, ClientID: "svc_1", IsActive: active, Scopes: scopes, CreatedAt: time.Now(), DPoPRequired: dpopRequired != nil && *dpopRequired}, nil
 }
 
 func (s *fakeServiceAccountService) List(ctx context.Context, p ListParams) (ListResult, error) {
@@ -164,14 +165,14 @@ func (s *fakeServiceAccountService) List(ctx context.Context, p ListParams) (Lis
 	return s.listResult, nil
 }
 
-func (s *fakeServiceAccountService) Revoke(ctx context.Context, id string) error {
+func (s *fakeServiceAccountService) Revoke(ctx context.Context, id string) (*ServiceAccount, error) {
 	s.revokeID = id
-	return s.revokeErr
+	return s.before(), s.revokeErr
 }
 
-func (s *fakeServiceAccountService) SetActive(ctx context.Context, id string, active bool) error {
+func (s *fakeServiceAccountService) SetActive(ctx context.Context, id string, active bool) (bool, error) {
 	s.setActiveValue = active
-	return s.setActiveErr
+	return s.before().IsActive, s.setActiveErr
 }
 
 func (s *fakeServiceAccountService) RotateSecret(ctx context.Context, id string, _ *auth.Claims, revokeOld bool) (*ServiceAccount, string, error) {

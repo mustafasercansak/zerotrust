@@ -162,16 +162,26 @@ func TestAccessToken_SignOutEverywhereInvalidatesIssuedTokens(t *testing.T) {
 	if _, err := f.svc.ExchangeCode(context.Background(), "code-pending", "client", "", "http://localhost/cb", pkceVerifier); err != ErrInvalidGrant {
 		t.Errorf("code issued before the revocation: err=%v want ErrInvalidGrant", err)
 	}
-	if f.user.SignedOutSince(time.Now().Add(2 * time.Second)) {
-		t.Error("tokens issued after the revocation must stay valid")
+	// The same second, but the next generation.
+	if err := f.codes.Save(context.Background(), &AuthCodeSession{
+		Code: "code-after", UserID: f.user.ID, ClientID: "client", RedirectURI: "http://localhost/cb",
+		CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", AuthTime: time.Now(), Generation: f.user.AuthGeneration,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := f.svc.ExchangeCode(context.Background(), "code-after", "client", "", "http://localhost/cb", pkceVerifier)
+	if err != nil {
+		t.Fatalf("code issued after the revocation: %v", err)
+	}
+	if code := f.userInfoStatus(resp.AccessToken); code != http.StatusOK {
+		t.Errorf("token issued after the revocation: userinfo status=%d want 200", code)
 	}
 }
 
 // signOutEverywhere does what the database part of a password reset does. Redis
 // is left alone, as if its cleanup had failed.
 func (f *accessFixture) signOutEverywhere() {
-	now := time.Now()
-	f.user.SessionsRevokedAt = &now
+	f.user.AuthGeneration++
 }
 
 // A refresh token must die with the password even when Redis could not be
@@ -183,9 +193,9 @@ func TestRefreshToken_OldGrantsDoNotSurviveASignOut(t *testing.T) {
 	refresh := func(token string) (*TokenResponse, error) {
 		return f.svc.ExchangeRefreshToken(ctx, token, "client", "", nil)
 	}
-	save := func(granted time.Time) string {
+	save := func() string {
 		token, err := f.refresh.Save(ctx, &OIDCRefreshSession{
-			UserID: f.user.ID, ClientID: "client", Scopes: []string{"offline_access"}, AuthTime: granted, GrantedAt: granted,
+			UserID: f.user.ID, ClientID: "client", Scopes: []string{"offline_access"}, AuthTime: time.Now(), Generation: f.user.AuthGeneration,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -193,8 +203,8 @@ func TestRefreshToken_OldGrantsDoNotSurviveASignOut(t *testing.T) {
 		return token
 	}
 
-	missed := save(time.Now().Add(-time.Hour))
-	rotated, err := refresh(save(time.Now().Add(-time.Hour)))
+	missed := save()
+	rotated, err := refresh(save())
 	if err != nil {
 		t.Fatalf("refresh before the sign-out: %v", err)
 	}
@@ -206,20 +216,20 @@ func TestRefreshToken_OldGrantsDoNotSurviveASignOut(t *testing.T) {
 	if _, err := refresh(rotated.RefreshToken); err != ErrInvalidGrant {
 		t.Errorf("token rotated just before the sign-out: err=%v want ErrInvalidGrant", err)
 	}
-	if _, err := refresh(save(time.Now().Add(time.Second))); err != nil {
+	if _, err := refresh(save()); err != nil {
 		t.Errorf("grant given after the sign-out: %v", err)
 	}
 }
 
-// The code exchange hands the time of the grant on, not the time of the exchange.
-func TestExchangeCode_RefreshTokenKeepsTheGrantTime(t *testing.T) {
+// The whole chain keeps the generation of the grant.
+func TestExchangeCode_RefreshTokenKeepsTheGeneration(t *testing.T) {
 	ctx := context.Background()
 	f := newAccessFixture(t)
-	granted := time.Now().Add(-2 * time.Minute)
+	f.user.AuthGeneration = 7
 	if err := f.codes.Save(ctx, &AuthCodeSession{
 		Code: "code-offline", UserID: f.user.ID, ClientID: "client", RedirectURI: "http://localhost/cb",
 		Scopes: []string{"offline_access"}, CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256",
-		AuthTime: granted.Add(-time.Hour), IssuedAt: granted,
+		AuthTime: time.Now(), Generation: 7,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -235,8 +245,8 @@ func TestExchangeCode_RefreshTokenKeepsTheGrantTime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !sess.GrantedAt.Equal(granted) {
-		t.Errorf("granted_at=%v want %v", sess.GrantedAt, granted)
+	if sess.Generation != 7 {
+		t.Errorf("generation=%d want 7", sess.Generation)
 	}
 }
 

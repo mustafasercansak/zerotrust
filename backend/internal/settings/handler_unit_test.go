@@ -25,12 +25,12 @@ func (m *mockSettingsStore) All(_ context.Context) (map[string]string, error) {
 	return m.allResult, nil
 }
 
-func (m *mockSettingsStore) Set(_ context.Context, key, value string) error {
+func (m *mockSettingsStore) Set(_ context.Context, key, value string) (string, error) {
 	if m.setErr != nil {
-		return m.setErr
+		return "", m.setErr
 	}
 	m.setCalls = append(m.setCalls, key+"="+value)
-	return nil
+	return m.allResult[key], nil
 }
 
 func TestAllowedKeysValidators(t *testing.T) {

@@ -1,0 +1,28 @@
+package user
+
+import (
+	"context"
+	"errors"
+
+	"github.com/jackc/pgx/v5"
+)
+
+// ErrSignedOut means the user was signed out everywhere, deactivated or deleted
+// since the sign-in in whose name something was to be stored.
+var ErrSignedOut = errors.New("signed_out_everywhere")
+
+// HoldGeneration makes sure that the user is active and still in the given auth
+// generation until tx ends. A sign-out everywhere changes the user row, so it
+// either came first and this returns ErrSignedOut, or it waits for tx and then
+// sees everything tx stored. Lock the user before any row that a sign-out
+// changes after it, such as a session; otherwise the two can block each other.
+func HoldGeneration(ctx context.Context, tx pgx.Tx, userID string, generation int64) error {
+	var one int
+	err := tx.QueryRow(ctx, `
+		SELECT 1 FROM users WHERE id = $1 AND is_active AND auth_generation = $2 FOR SHARE
+	`, userID, generation).Scan(&one)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return ErrSignedOut
+	}
+	return err
+}

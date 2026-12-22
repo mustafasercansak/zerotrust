@@ -103,7 +103,7 @@ func (h *Handler) sessionClaims(r *http.Request) *auth.Claims {
 
 // tokenUser returns the user behind a validated access token, or nil when the
 // token is no longer good: it was revoked, the account is gone or deactivated,
-// or the user was signed out everywhere after it was issued.
+// or the user was signed out everywhere since the sign-in it goes back to.
 func (h *Handler) tokenUser(ctx context.Context, claims *auth.Claims) *user.User {
 	if h.authSvc != nil && h.authSvc.IsRevoked(ctx, claims.ID) {
 		return nil
@@ -112,7 +112,7 @@ func (h *Handler) tokenUser(ctx context.Context, claims *auth.Claims) *user.User
 	if err != nil || u == nil || !u.IsActive {
 		return nil
 	}
-	if claims.IssuedAt != nil && u.SignedOutSince(claims.IssuedAt.Time) {
+	if claims.Generation != u.AuthGeneration {
 		return nil
 	}
 	return u
@@ -164,13 +164,14 @@ func isSafeOIDCError(err error) bool {
 const reauthParam = "reauth"
 
 // redirectToLogin sends the browser to the login page and from there back to
-// this request. redirectURI has been validated.
-func (h *Handler) redirectToLogin(w http.ResponseWriter, r *http.Request, redirectURI string, reauth bool) {
+// this request. redirectURI has been validated. reauth demands a sign-in other
+// than the one of claims, which are nil without a session.
+func (h *Handler) redirectToLogin(w http.ResponseWriter, r *http.Request, redirectURI string, claims *auth.Claims, reauth bool) {
 	back := r.RequestURI
 	if reauth {
 		target := *r.URL
 		q := target.Query()
-		id, err := h.requests.SaveReauth(r.Context(), q)
+		id, err := h.requests.SaveReauth(r.Context(), q, claims)
 		if err != nil {
 			slog.Error("oidc re-authentication not stored", "error", err)
 			authorizeRedirectError(w, r, redirectURI, "server_error", q.Get("state"))
@@ -233,14 +234,14 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 			authorizeRedirectError(w, r, redirectURI, "login_required", state)
 			return
 		}
-		h.redirectToLogin(w, r, redirectURI, prompt == "login" || maxAgeStr != "")
+		h.redirectToLogin(w, r, redirectURI, nil, prompt == "login" || maxAgeStr != "")
 		return
 	}
 
-	reauthenticated := h.requests.TakeReauth(r.Context(), query, claims.AuthenticatedAt())
+	reauthenticated := h.requests.TakeReauth(r.Context(), query, claims)
 	// prompt=login: force re-authentication regardless of existing session.
 	if prompt == "login" && !reauthenticated {
-		h.redirectToLogin(w, r, redirectURI, true)
+		h.redirectToLogin(w, r, redirectURI, claims, true)
 		return
 	}
 
@@ -254,7 +255,7 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 					authorizeRedirectError(w, r, redirectURI, "login_required", state)
 					return
 				}
-				h.redirectToLogin(w, r, redirectURI, true)
+				h.redirectToLogin(w, r, redirectURI, claims, true)
 				return
 			}
 		}
@@ -279,6 +280,7 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 		CodeChallengeMethod: query.Get("code_challenge_method"),
 		Nonce:               query.Get("nonce"),
 		State:               state,
+		LoginID:             claims.LoginID,
 		AuthTime:            claims.AuthenticatedAt(),
 	})
 	if err != nil {
@@ -334,12 +336,9 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"mfa_unavailable"}`, http.StatusServiceUnavailable)
 			return
 		}
-		if enabled {
-			rt, rtErr := r.Cookie("refresh_token")
-			if rtErr != nil || !authmw.HasRecentMFACookie(r.Context(), h.rdb, claims.UserID, rt.Value) {
-				http.Error(w, `{"error":"mfa_required"}`, http.StatusForbidden)
-				return
-			}
+		if enabled && !authmw.HasRecentMFA(r.Context(), h.rdb, claims) {
+			http.Error(w, `{"error":"mfa_required"}`, http.StatusForbidden)
+			return
 		}
 	}
 
@@ -394,24 +393,11 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// One consent, one code.
-	if err := h.requests.Consume(r.Context(), req.RequestID); err != nil {
+	code, err := h.svc.CreateAuthCode(r.Context(), req.RequestID, pending, claims)
+	if errors.Is(err, ErrAuthRequestInvalid) {
 		writeAuthRequestError(w, err)
 		return
 	}
-
-	// Create Auth Code
-	code, err := h.svc.CreateAuthCodeSession(
-		r.Context(),
-		claims.UserID,
-		pending.ClientID,
-		pending.RedirectURI,
-		pending.Scopes,
-		pending.CodeChallenge,
-		pending.CodeChallengeMethod,
-		pending.Nonce,
-		claims.AuthenticatedAt(),
-	)
 	if err != nil {
 		slog.Error("oidc auth code creation failed", "error", err, "client_id", req.ClientID)
 		w.Header().Set("Content-Type", "application/json")

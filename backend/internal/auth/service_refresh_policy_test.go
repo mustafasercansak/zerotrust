@@ -22,7 +22,7 @@ type testSessionStoreSingleWinner struct {
 	currentExpires time.Time
 }
 
-func (s *testSessionStoreSingleWinner) Create(ctx context.Context, userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) error {
+func (s *testSessionStoreSingleWinner) Create(ctx context.Context, _ NewSession) error {
 	return nil
 }
 
@@ -30,7 +30,7 @@ func (s *testSessionStoreSingleWinner) RevokeForDevice(ctx context.Context, user
 	return nil
 }
 
-func (s *testSessionStoreSingleWinner) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (s *testSessionStoreSingleWinner) RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	s.mu.Lock()
 	if s.used {
 		s.mu.Unlock()
@@ -39,7 +39,7 @@ func (s *testSessionStoreSingleWinner) RotateSession(ctx context.Context, oldHas
 	s.used = true
 	s.mu.Unlock()
 
-	_, _, _, _, _, err := generate(s.rotateUserID, s.lastActiveAt, s.currentExpires, time.Now())
+	_, _, _, _, err := generate(StoredSession{UserID: s.rotateUserID, LastActiveAt: s.lastActiveAt, ExpiresAt: s.currentExpires, AuthenticatedAt: time.Now()})
 	return err
 }
 
@@ -84,13 +84,13 @@ type testSessionStore struct {
 	rotateLastActive time.Time
 	rotateExpiresAt  time.Time
 
-	receivedNewExpiry time.Time
-	rotateErr         error
+	rotateErr error
 
 	rotateAuthenticatedAt time.Time
+	rotateGeneration      int64
 }
 
-func (s *testSessionStore) Create(ctx context.Context, userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) error {
+func (s *testSessionStore) Create(ctx context.Context, _ NewSession) error {
 	return nil
 }
 
@@ -98,16 +98,15 @@ func (s *testSessionStore) RevokeForDevice(ctx context.Context, userID, ip, user
 	return nil
 }
 
-func (s *testSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (s *testSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	if s.rotateErr != nil {
 		return s.rotateErr
 	}
-	_, _, _, _, exp, err := generate(s.rotateUserID, s.rotateLastActive, s.rotateExpiresAt, s.rotateAuthenticatedAt)
-	if err != nil {
-		return err
-	}
-	s.receivedNewExpiry = exp
-	return nil
+	_, _, _, _, err := generate(StoredSession{
+		UserID: s.rotateUserID, LastActiveAt: s.rotateLastActive, ExpiresAt: s.rotateExpiresAt,
+		LoginID: "login-1", Generation: s.rotateGeneration, AuthenticatedAt: s.rotateAuthenticatedAt,
+	})
+	return err
 }
 
 func (s *testSessionStore) Revoke(ctx context.Context, hash string) error {
@@ -248,12 +247,12 @@ func TestRefreshTokens_PreservesAbsoluteExpiryAcrossRotation(t *testing.T) {
 	}
 	svc := newRefreshPolicyService(t, &user.User{ID: "u1", Email: "u1@example.com", Locale: "en", Roles: []string{"viewer"}, IsActive: true}, store, nil)
 
-	_, err := svc.RefreshTokens(context.Background(), "refresh-token", "127.0.0.1", "ua", nil)
+	pair, err := svc.RefreshTokens(context.Background(), "refresh-token", "127.0.0.1", "ua", nil)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if !store.receivedNewExpiry.Equal(abs) {
-		t.Fatalf("expected rotated session to keep absolute expiry %v, got %v", abs, store.receivedNewExpiry)
+	if !pair.SessionExpiresAt.Equal(abs) {
+		t.Fatalf("expected rotated session to keep absolute expiry %v, got %v", abs, pair.SessionExpiresAt)
 	}
 }
 

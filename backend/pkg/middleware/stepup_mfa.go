@@ -2,8 +2,6 @@ package middleware
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -85,14 +83,13 @@ func RequireRecentMFA(mfa auth.MFAChecker, rdb *redis.Client, window time.Durati
 				return
 			}
 
-			rt, err := refreshTokenFromCookie(r)
-			if err != nil {
-				writeError(w, http.StatusForbidden, "mfa_required")
+			// A token from before the login ID existed: let the browser refresh it
+			// instead of using up a code whose proof could not be kept.
+			if claims.LoginID == "" {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
 				return
 			}
-
-			sessionHash := hashOpaqueToken(rt)
-			if hasRecentMFA(r.Context(), rdb, claims.UserID, sessionHash) {
+			if HasRecentMFA(r.Context(), rdb, claims) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -119,7 +116,7 @@ func RequireRecentMFA(mfa auth.MFAChecker, rdb *redis.Client, window time.Durati
 			// Successful step-up clears the failure counter.
 			clearStepUpFailures(r.Context(), rdb, claims.UserID)
 
-			if err := markRecentMFA(r.Context(), rdb, claims.UserID, sessionHash, window); err != nil {
+			if err := MarkRecentMFA(r.Context(), rdb, claims, window); err != nil {
 				writeError(w, http.StatusInternalServerError, "internal_error")
 				return
 			}
@@ -168,49 +165,35 @@ func writeFactorsUnknown(w http.ResponseWriter, userID string, err error) {
 	writeError(w, http.StatusServiceUnavailable, "mfa_unavailable")
 }
 
-// HasRecentMFACookie reports whether this refresh-token session has an active
-// step-up proof in Redis. Returns false on any error or missing data.
-func HasRecentMFACookie(ctx context.Context, rdb *redis.Client, userID, refreshToken string) bool {
-	if rdb == nil || userID == "" || refreshToken == "" {
-		return false
-	}
-	return hasRecentMFA(ctx, rdb, userID, hashOpaqueToken(refreshToken))
+// recentMFAKey is the Redis key that marks a session as recently confirmed with a
+// second factor. The login ID stays the same for as long as the session lives, so
+// the proof outlasts token refreshes and never moves to another session.
+func recentMFAKey(claims *auth.Claims) string {
+	return "mfa:recent:" + claims.UserID + ":" + claims.LoginID
 }
 
-// MarkRecentMFACookie marks the current refresh-token session as recently MFA-verified.
-func MarkRecentMFACookie(ctx context.Context, rdb *redis.Client, userID, refreshToken string, window time.Duration) error {
+// HasRecentMFA reports whether the session of these claims has an active step-up
+// proof in Redis. Returns false on any error or missing data.
+func HasRecentMFA(ctx context.Context, rdb *redis.Client, claims *auth.Claims) bool {
+	if rdb == nil || claims == nil || claims.UserID == "" || claims.LoginID == "" {
+		return false
+	}
+	exists, err := rdb.Exists(ctx, recentMFAKey(claims)).Result()
+	return err == nil && exists > 0
+}
+
+// MarkRecentMFA marks the session of these claims as recently MFA-verified.
+func MarkRecentMFA(ctx context.Context, rdb *redis.Client, claims *auth.Claims, window time.Duration) error {
 	if rdb == nil {
 		return errors.New("redis_not_configured")
 	}
-	if userID == "" || refreshToken == "" {
+	if claims == nil || claims.UserID == "" || claims.LoginID == "" {
 		return errors.New("missing_mfa_marker_fields")
 	}
 	if window <= 0 {
 		window = defaultStepUpMFAWindow
 	}
-	return markRecentMFA(ctx, rdb, userID, hashOpaqueToken(refreshToken), window)
-}
-
-func markRecentMFA(ctx context.Context, rdb *redis.Client, userID, sessionHash string, window time.Duration) error {
-	return auth.MarkRecentMFA(ctx, rdb, userID, sessionHash, window)
-}
-
-func hasRecentMFA(ctx context.Context, rdb *redis.Client, userID, sessionHash string) bool {
-	exists, err := rdb.Exists(ctx, auth.RecentMFAKey(userID, sessionHash)).Result()
-	return err == nil && exists > 0
-}
-
-func hashOpaqueToken(token string) string {
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
-}
-
-func refreshTokenFromCookie(r *http.Request) (string, error) {
-	c, err := r.Cookie("refresh_token")
-	if err != nil || c.Value == "" {
-		return "", errors.New("missing_refresh_cookie")
-	}
-	return c.Value, nil
+	return rdb.Set(ctx, recentMFAKey(claims), "1", window).Err()
 }
 
 // PasskeyChecker reports whether a user has registered a passkey.
@@ -258,16 +241,16 @@ func (f *stepUpFactors) ValidateStepUp(ctx context.Context, userID, code string)
 	return f.totp != nil && f.totp.ValidateStepUp(ctx, userID, code)
 }
 
-func (f *stepUpFactors) Setup(ctx context.Context, userID, email, currentCode string) (string, string, []string, error) {
+func (f *stepUpFactors) Setup(ctx context.Context, userID string, generation int64, email, currentCode string) (string, string, []string, error) {
 	if f.totp == nil {
 		return "", "", nil, errTOTPDisabled
 	}
-	return f.totp.Setup(ctx, userID, email, currentCode)
+	return f.totp.Setup(ctx, userID, generation, email, currentCode)
 }
 
-func (f *stepUpFactors) VerifyAndEnable(ctx context.Context, userID, code, candidate string) error {
+func (f *stepUpFactors) VerifyAndEnable(ctx context.Context, userID string, generation int64, code, candidate string) error {
 	if f.totp == nil {
 		return errTOTPDisabled
 	}
-	return f.totp.VerifyAndEnable(ctx, userID, code, candidate)
+	return f.totp.VerifyAndEnable(ctx, userID, generation, code, candidate)
 }

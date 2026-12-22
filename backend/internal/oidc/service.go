@@ -89,40 +89,39 @@ func (s *Service) authenticateClient(ctx context.Context, clientID, clientSecret
 	return false, nil
 }
 
-// CreateAuthCodeSession initializes and saves an authorization code session.
-// authTime is when the user signed in; clients receive it as auth_time.
-func (s *Service) CreateAuthCodeSession(ctx context.Context, userID, clientID, redirectURI string, scopes []string, codeChallenge, codeChallengeMethod, nonce string, authTime time.Time) (string, error) {
-	client, err := s.clientRepo.FindByClientID(ctx, clientID)
+// CreateAuthCode answers a pending authorization request with a code and uses the
+// request up. claims are those of the session that approved it; clients receive
+// the time of its sign-in as auth_time.
+func (s *Service) CreateAuthCode(ctx context.Context, requestID string, req *AuthRequest, claims *auth.Claims) (string, error) {
+	client, err := s.clientRepo.FindByClientID(ctx, req.ClientID)
 	if err != nil {
 		return "", err
 	}
 
-	if !client.ValidateRedirectURI(redirectURI) {
+	if !client.ValidateRedirectURI(req.RedirectURI) {
 		return "", ErrInvalidRedirectURI
 	}
 
-	if !client.ValidateScope(scopes) {
+	if !client.ValidateScope(req.Scopes) {
 		return "", ErrInvalidScope
 	}
 
 	code := uuid.NewString()
-	session := &AuthCodeSession{
+	err = s.codeStore.SaveAnswer(ctx, requestID, &AuthCodeSession{
 		Code:                code,
-		UserID:              userID,
-		ClientID:            clientID,
-		RedirectURI:         redirectURI,
-		Scopes:              scopes,
-		CodeChallenge:       codeChallenge,
-		CodeChallengeMethod: codeChallengeMethod,
-		Nonce:               nonce,
-		AuthTime:            authTime,
-		IssuedAt:            time.Now(),
-	}
-
-	if err := s.codeStore.Save(ctx, session); err != nil {
+		UserID:              claims.UserID,
+		ClientID:            req.ClientID,
+		RedirectURI:         req.RedirectURI,
+		Scopes:              req.Scopes,
+		CodeChallenge:       req.CodeChallenge,
+		CodeChallengeMethod: req.CodeChallengeMethod,
+		Nonce:               req.Nonce,
+		AuthTime:            claims.AuthenticatedAt(),
+		Generation:          claims.Generation,
+	})
+	if err != nil {
 		return "", err
 	}
-
 	return code, nil
 }
 
@@ -142,7 +141,8 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 		return nil, ErrInvalidGrant
 	}
 
-	if session.RedirectURI != redirectURI {
+	// The rule is checked again for codes stored before it existed.
+	if session.RedirectURI != redirectURI || !validRedirectURI(redirectURI) {
 		return nil, ErrInvalidRedirectURI
 	}
 
@@ -159,15 +159,13 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 		}
 	}
 
-	// Taken before the user is read: a sign-out everywhere that this read does not
-	// see yet then still counts as later than the tokens.
-	now := time.Now()
 	u, err := s.userSvc.FindByID(ctx, session.UserID)
-	if err != nil || !u.IsActive || u.SignedOutSince(session.issuedAt()) {
+	if err != nil || !u.IsActive || u.AuthGeneration != session.Generation {
 		return nil, ErrInvalidGrant
 	}
 
 	// Generate standard OAuth2 Access Token
+	now := time.Now()
 	accessTTL := accessTokenTTL
 
 	accessClaims := auth.Claims{
@@ -177,6 +175,7 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 		Permissions: []string{}, // intentionally empty: OIDC access tokens are issued to external clients and must not carry internal RBAC permissions or roles (#81)
 		Scopes:      session.Scopes, // granted OAuth2 scopes, used by UserInfo to filter the response
 		SubType:     auth.SubTypeUser,
+		Generation:  session.Generation,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    s.issuer,
 			Subject:   u.ID,
@@ -248,11 +247,11 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 
 	if s.refreshStore != nil && hasScope(session.Scopes, "offline_access") {
 		rt, rtErr := s.refreshStore.Save(ctx, &OIDCRefreshSession{
-			UserID:    u.ID,
-			ClientID:  clientID,
-			Scopes:    session.Scopes,
-			AuthTime:  session.AuthTime,
-			GrantedAt: session.issuedAt(),
+			UserID:     u.ID,
+			ClientID:   clientID,
+			Scopes:     session.Scopes,
+			AuthTime:   session.AuthTime,
+			Generation: session.Generation,
 		})
 		if rtErr != nil {
 			return nil, rtErr
@@ -309,12 +308,12 @@ func (s *Service) ExchangeRefreshToken(ctx context.Context, refreshToken, client
 		}
 	}
 
-	now := time.Now() // before the read, as in ExchangeCode
 	u, err := s.userSvc.FindByID(ctx, sess.UserID)
-	if err != nil || !u.IsActive || u.SignedOutSince(sess.grantedAt()) {
+	if err != nil || !u.IsActive || u.AuthGeneration != sess.Generation {
 		return nil, ErrInvalidGrant
 	}
 
+	now := time.Now()
 	accessTTL := accessTokenTTL
 	accessClaims := auth.Claims{
 		UserID:      u.ID,
@@ -323,6 +322,7 @@ func (s *Service) ExchangeRefreshToken(ctx context.Context, refreshToken, client
 		Permissions: []string{},
 		Scopes:      scopes, // granted OAuth2 scopes, used by UserInfo to filter the response
 		SubType:     auth.SubTypeUser,
+		Generation:  sess.Generation,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    s.issuer,
 			Subject:   u.ID,
@@ -338,12 +338,12 @@ func (s *Service) ExchangeRefreshToken(ctx context.Context, refreshToken, client
 	}
 
 	newRT, err := s.refreshStore.Save(ctx, &OIDCRefreshSession{
-		UserID:    u.ID,
-		ClientID:  clientID,
-		Scopes:    scopes,
-		AuthTime:  sess.AuthTime,
-		GrantedAt: sess.grantedAt(),
-		FamilyID:  sess.FamilyID, // keep the grant chain identity for reuse detection
+		UserID:     u.ID,
+		ClientID:   clientID,
+		Scopes:     scopes,
+		AuthTime:   sess.AuthTime,
+		Generation: sess.Generation,
+		FamilyID:   sess.FamilyID, // keep the grant chain identity for reuse detection
 	})
 	if err != nil {
 		return nil, err

@@ -256,6 +256,7 @@ Check these points before the first start of a version that contains migrations 
   docker exec -u 0 zerotrust_backend chown -R "$(docker exec zerotrust_backend id -u)" /app/uploads
   ```
 - **Sign-in time of open sessions.** Migration 000036 cannot know when the user of an existing session signed in and uses the last token refresh, which is later than the real sign-in. OIDC clients therefore receive an `auth_time` that is too recent, and `max_age` asks for a new sign-in too late. This ends for each session when it expires, at the latest `session_absolute_timeout_seconds` (default 8 hours) after its sign-in. If clients depend on the exact time, sign all users out during the upgrade.
+- **Session table.** Migration 000038 gives every stored session a random login ID, which rewrites the `sessions` table and locks it meanwhile. Open sessions stay valid. Stop all old backend instances before the upgrade: an old one resets passwords without raising the user's generation.
 - **Country list.** If `country_allowlist` is set, make sure the GeoIP database is present. Public addresses without a known country used to pass and are now refused, administrators included.
 - **OIDC redirect addresses.** Clients with a plain `http` address outside `localhost` receive no codes any more; register an `https` address for them.
 - **DPoP clients.** Proofs must carry the public origin in `htu`. Set `DPOP_EXPECTED_ORIGIN` if they use another address than `PUBLIC_ORIGIN`.

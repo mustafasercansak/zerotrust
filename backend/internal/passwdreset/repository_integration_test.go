@@ -127,7 +127,7 @@ func TestRepositoryConsumeAndResetSuccessRevokesSessions(t *testing.T) {
 		t.Fatal("password hash was not updated to the new password")
 	}
 
-	if after, err := userRepo.FindByID(ctx, u.ID); err != nil || !after.SignedOutSince(u.CreatedAt) {
+	if after, err := userRepo.FindByID(ctx, u.ID); err != nil || after.AuthGeneration != 1 {
 		t.Fatalf("the reset did not record the sign-out: %+v err=%v", after, err)
 	}
 

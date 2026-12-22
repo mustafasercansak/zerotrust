@@ -14,6 +14,7 @@ import (
 	"github.com/redis/go-redis/v9"
 
 	"github.com/zerotrust/backend/internal/auth"
+	"github.com/zerotrust/backend/internal/user"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
 )
 
@@ -31,14 +32,14 @@ type mockMFAService struct {
 	regenerateErr   error
 }
 
-func (m *mockMFAService) Setup(context.Context, string, string, string) (string, string, []string, error) {
+func (m *mockMFAService) Setup(context.Context, string, int64, string, string) (string, string, []string, error) {
 	if m.setupErr != nil {
 		return "", "", nil, m.setupErr
 	}
 	return m.setupOTP, m.setupSecret, m.setupCodes, nil
 }
 
-func (m *mockMFAService) VerifyAndEnable(context.Context, string, string, string) error {
+func (m *mockMFAService) VerifyAndEnable(context.Context, string, int64, string, string) error {
 	return m.verifyErr
 }
 
@@ -66,7 +67,7 @@ func (m *mockMFAService) RegenerateRecoveryCodes(context.Context, string) ([]str
 }
 
 func withMFAClaims(req *http.Request) *http.Request {
-	claims := &auth.Claims{UserID: "u1", Email: "u1@example.com"}
+	claims := &auth.Claims{UserID: "u1", LoginID: "login1", Email: "u1@example.com"}
 	ctx := context.WithValue(req.Context(), authmw.ClaimsKey, claims)
 	return req.WithContext(ctx)
 }
@@ -291,7 +292,6 @@ func TestMFAHandlerStepUp_Success(t *testing.T) {
 
 	h := NewHandler(&mockMFAService{validateOK: true}, rdb, time.Minute)
 	req := withMFAClaims(httptest.NewRequest(http.MethodPost, "/api/v1/mfa/step-up", bytes.NewBufferString(`{"code":"123456"}`)))
-	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "some-refresh-token"})
 	rr := httptest.NewRecorder()
 
 	h.StepUp(rr, req)
@@ -517,20 +517,20 @@ func TestMFAHandlerStepUp_ExtendedPaths(t *testing.T) {
 		}
 	})
 
-	t.Run("no refresh cookie", func(t *testing.T) {
+	t.Run("token without a login ID", func(t *testing.T) {
 		h := NewHandler(&mockMFAService{validateOK: true}, rdb, 0)
-		req := withMFAClaims(httptest.NewRequest(http.MethodPost, "/api/v1/mfa/step-up", bytes.NewBufferString(`{"code":"123456"}`)))
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/mfa/step-up", bytes.NewBufferString(`{"code":"123456"}`))
+		req = req.WithContext(context.WithValue(req.Context(), authmw.ClaimsKey, &auth.Claims{UserID: "u1"}))
 		rr := httptest.NewRecorder()
 		h.StepUp(rr, req)
-		if rr.Code != http.StatusBadRequest {
-			t.Fatalf("status=%d want=%d", rr.Code, http.StatusBadRequest)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status=%d want=%d", rr.Code, http.StatusUnauthorized)
 		}
 	})
 
 	t.Run("redis error returns 500", func(t *testing.T) {
 		h := NewHandler(&mockMFAService{validateOK: true}, rdb, time.Minute)
 		req := withMFAClaims(httptest.NewRequest(http.MethodPost, "/api/v1/mfa/step-up", bytes.NewBufferString(`{"code":"123456"}`)))
-		req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "some-token"})
 		rr := httptest.NewRecorder()
 		h.StepUp(rr, req)
 		if rr.Code != http.StatusInternalServerError {
@@ -580,3 +580,15 @@ func TestMFAHandlerRegenerateRecoveryCodes(t *testing.T) {
 	})
 }
 
+
+// The session was signed out everywhere while the request ran.
+func TestMFAHandler_SignedOutMeanwhile(t *testing.T) {
+	h := NewHandler(&mockMFAService{setupErr: user.ErrSignedOut, verifyErr: user.ErrSignedOut}, nil, 0)
+	for name, handler := range map[string]http.HandlerFunc{"setup": h.Setup, "verify": h.Verify} {
+		rr := httptest.NewRecorder()
+		handler(rr, withMFAClaims(httptest.NewRequest(http.MethodPost, "/api/v1/mfa/"+name, bytes.NewBufferString(`{"code":"123456"}`))))
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("%s: status=%d want 401", name, rr.Code)
+		}
+	}
+}

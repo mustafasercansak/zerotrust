@@ -149,16 +149,19 @@ func (m *mockUserManager) UpdateProfile(_ context.Context, userID, firstName, la
 	return m.updateProfileUser, nil
 }
 
-func (m *mockUserManager) SetRoles(_ context.Context, userID string, roles []string) error {
+func (m *mockUserManager) SetRoles(_ context.Context, userID string, roles []string) ([]string, error) {
 	m.lastSetRolesID = userID
 	m.lastSetRoles = append([]string(nil), roles...)
-	return m.setRolesErr
+	if m.findByIDUser == nil {
+		return nil, m.setRolesErr
+	}
+	return m.findByIDUser.Roles, m.setRolesErr
 }
 
-func (m *mockUserManager) SetActive(_ context.Context, userID string, active bool) error {
+func (m *mockUserManager) SetActive(_ context.Context, userID string, active bool) (bool, error) {
 	m.lastSetActiveID = userID
 	m.lastSetActiveValue = active
-	return m.setActiveErr
+	return m.findByIDUser != nil && m.findByIDUser.IsActive, m.setActiveErr
 }
 
 func (m *mockUserManager) BulkSetActive(_ context.Context, userIDs []string, active bool) (map[string]bool, error) {

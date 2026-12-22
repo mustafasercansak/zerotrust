@@ -14,8 +14,8 @@ type store interface {
 	FindByEmail(ctx context.Context, email string) (*User, error)
 	FindByID(ctx context.Context, id string) (*User, error)
 	List(ctx context.Context, p ListParams) (ListResult, error)
-	SetRoles(ctx context.Context, userID string, roles []string) error
-	SetActive(ctx context.Context, userID string, active bool) error
+	SetRoles(ctx context.Context, userID string, roles []string) (before []string, err error)
+	SetActive(ctx context.Context, userID string, active bool) (before bool, err error)
 	BulkSetActive(ctx context.Context, userIDs []string, active bool) (before map[string]bool, err error)
 	UpdateProfile(ctx context.Context, userID, firstName, lastName string) (*User, error)
 	GetPermissions(ctx context.Context, userID string) ([]string, error)
@@ -77,11 +77,11 @@ func (s *Service) List(ctx context.Context, p ListParams) (ListResult, error) {
 	return s.repo.List(ctx, p)
 }
 
-func (s *Service) SetRoles(ctx context.Context, userID string, roles []string) error {
+func (s *Service) SetRoles(ctx context.Context, userID string, roles []string) (before []string, err error) {
 	return s.repo.SetRoles(ctx, userID, roles)
 }
 
-func (s *Service) SetActive(ctx context.Context, userID string, active bool) error {
+func (s *Service) SetActive(ctx context.Context, userID string, active bool) (before bool, err error) {
 	return s.repo.SetActive(ctx, userID, active)
 }
 

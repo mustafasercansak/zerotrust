@@ -159,3 +159,72 @@ func TestAuthorize_RefusesAStoredUnsafeRedirectURI(t *testing.T) {
 		t.Errorf("status=%d body=%s location=%s", rr.Code, rr.Body.String(), rr.Header().Get("Location"))
 	}
 }
+
+// Whole seconds are not enough to tell two sign-ins apart: the one the user was
+// sent away with, one from another browser just before, and the new one.
+func TestAuthorize_ReauthenticationWithinOneSecond(t *testing.T) {
+	f := newAccessFixture(t)
+	now := time.Now()
+	current := f.tokenOfLogin(t, "current", now)
+	other := f.tokenOfLogin(t, "other-browser", now.Add(-20*time.Millisecond))
+	back := f.authorize(t, authorizeURL+"&prompt=login", current).Query().Get("redirect_to")
+	for name, token := range map[string]string{
+		"the same sign-in":              current,
+		"the same sign-in, later clock": f.tokenOfLogin(t, "current", now.Add(time.Minute)),
+		"a sign-in from before":         other,
+		"a token without a login ID":    f.tokenOfLogin(t, "", now.Add(time.Minute)),
+	} {
+		if loc := f.authorize(t, back, token); loc.Path != "/auth/login" {
+			t.Errorf("%s was accepted: sent to %s", name, loc.Path)
+		}
+	}
+	if loc := f.authorize(t, back, f.tokenOfLogin(t, "new", time.Now())); loc.Path != "/oauth2/consent" {
+		t.Errorf("the new sign-in: sent to %s, want the consent page", loc.Path)
+	}
+}
+
+// One consent gives one code, and a consent is only used up together with it.
+func TestSaveAnswer_UsesTheRequestUpWithTheCode(t *testing.T) {
+	ctx := context.Background()
+	requests := newRequestStore(t)
+	codes := NewAuthCodeStore(requests.rdb)
+	id, err := requests.Save(ctx, &AuthRequest{UserID: "u1", ClientID: "c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := &AuthCodeSession{Code: "first", UserID: "u1", ClientID: "c1"}
+	if err := codes.SaveAnswer(ctx, id, first); err != nil {
+		t.Fatalf("first answer: %v", err)
+	}
+	if _, err := requests.Peek(ctx, id); err != ErrAuthRequestInvalid {
+		t.Errorf("the request is still open: err=%v", err)
+	}
+	// The Redis client repeats a command when it lost the reply.
+	if err := codes.SaveAnswer(ctx, id, first); err != nil {
+		t.Errorf("repeated command: %v", err)
+	}
+	if err := codes.SaveAnswer(ctx, id, &AuthCodeSession{Code: "second", UserID: "u1", ClientID: "c1"}); err != ErrAuthRequestInvalid {
+		t.Errorf("second answer: err=%v want ErrAuthRequestInvalid", err)
+	}
+	if _, err := codes.GetAndConsume(ctx, "second"); err != ErrAuthCodeNotFound {
+		t.Errorf("the second answer got a code: err=%v", err)
+	}
+	if got, err := codes.GetAndConsume(ctx, "first"); err != nil || got.UserID != "u1" {
+		t.Errorf("first code: %+v err=%v", got, err)
+	}
+}
+
+// A code issued for an address that the redirect rule refuses today is worthless.
+func TestExchangeCode_RefusesAnUnsafeRedirectURI(t *testing.T) {
+	f := newAccessFixture(t)
+	const unsafe = "http://app.example.com/cb"
+	if err := f.codes.Save(context.Background(), &AuthCodeSession{
+		Code: "unsafe", UserID: f.user.ID, ClientID: "client", RedirectURI: unsafe,
+		CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256", AuthTime: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ExchangeCode(context.Background(), "unsafe", "client", "", unsafe, pkceVerifier); err != ErrInvalidRedirectURI {
+		t.Errorf("err=%v want ErrInvalidRedirectURI", err)
+	}
+}

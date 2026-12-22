@@ -133,7 +133,12 @@ Sessions have two independent timeouts enforced at the refresh endpoint:
 - **Idle timeout**: if `last_used_at` is older than the idle threshold, the session is considered expired.
 - **Absolute timeout**: if `expires_at` is in the past, the session is expired regardless of activity.
 
-A refresh keeps the time of the sign-in (`authenticated_at`). OIDC clients receive it as `auth_time`, and `max_age` is measured against it.
+Two values identify a sign-in; neither depends on a clock:
+
+- **Login ID** (`sessions.login_id`, token claim `sid`): random, made at the sign-in and kept by every refresh. It tells two sign-ins of the same user apart, for example for step-up proofs and for `prompt=login`.
+- **Generation** (`users.auth_generation`, copied to `sessions.auth_generation` and the token claim `gen`): goes up whenever the user is signed out everywhere (password change or reset, admin revoke-all, refresh-token reuse). Whatever carries an older generation is refused: access tokens at the next request, refresh tokens, logins that wait for their second factor, and OIDC grants. Creating or refreshing a session, setting up TOTP and registering a passkey check the generation in the transaction that writes, with the user row locked, so a password reset that runs at the same moment always wins.
+
+A refresh also keeps the time of the sign-in (`authenticated_at`). OIDC clients receive it as `auth_time`, and `max_age` is measured against it.
 
 Admin users have a shorter idle timeout by default (`session_idle_timeout_seconds_admin`, default 3 min) than regular users (`session_idle_timeout_seconds`, default 5 min). Both are configurable in system settings.
 
@@ -158,7 +163,7 @@ A Content-Security-Policy (`default-src 'self'; script-src 'self'; style-src 'se
 
 Sensitive admin operations (role changes, session revocation, OIDC client management, settings changes, service account mutations, user creation) require re-verification of MFA within the last 10 minutes. Self-service MFA management (`/mfa/setup`, `/mfa/verify`, `/mfa/disable`) and passkey registration/deletion require the same recent proof for users who already have a second factor. A TOTP app and a passkey count equally, here and for approving an OIDC consent. This limits the blast radius of a hijacked admin session: even with a valid access token, the attacker cannot perform high-impact actions without the second factor.
 
-Step-up state is stored in Redis with a 10-minute TTL, bound to the session's current refresh token. When that token rotates, the proof moves to the new one with its remaining lifetime, so a refresh neither loses nor extends it. This also holds when the refresh happens while the code is being checked. A passkey confirmation belongs to the session it was started in and cannot be exchanged with a passkey login of the same user. The frontend prompts for a TOTP code (`POST /api/v1/mfa/step-up`) or a passkey (`POST /api/v1/webauthn/step-up/begin` and `/finish`) before retrying the protected action.
+Step-up state is stored in Redis with a 10-minute TTL, bound to the login ID of the session. A refresh neither loses nor extends the proof, and it does not count for another session of the same user. A passkey confirmation belongs to the session it was started in and cannot be exchanged with a passkey login of the same user. The frontend prompts for a TOTP code (`POST /api/v1/mfa/step-up`) or a passkey (`POST /api/v1/webauthn/step-up/begin` and `/finish`) before retrying the protected action.
 
 Step-up validation fails closed when the Redis replay store is unavailable. When the user's second factors cannot be read, the request answers `503 mfa_unavailable` instead of treating the user as one without a second factor. Backup recovery codes are single-use and consumed atomically under a row lock (`SELECT … FOR UPDATE`), so two concurrent requests presenting the same code cannot both succeed.
 
@@ -192,7 +197,7 @@ A client without a stored secret is public and must use PKCE, whatever secret it
 
 #### Ending Access for OIDC Clients
 
-Access tokens issued to OIDC clients live one hour. `/oauth2/userinfo` and `/oauth2/introspect` therefore check the account on every call: tokens of a deleted or deactivated user are refused at once. Signing a user out everywhere (password change or reset, admin revoke-all, refresh-token reuse) also invalidates the access tokens, refresh tokens and pending authorization codes that go back to a sign-in or approval before it. The time of the sign-out is stored with the user in PostgreSQL (`users.sessions_revoked_at`), in the same transaction as a password reset, so it holds even if Redis is down at that moment. A login or a refresh that was already under way with the old password is refused as well. A client that verifies tokens only locally, by signature, does not notice this until the token expires; it should call introspection when that matters.
+Access tokens issued to OIDC clients live one hour. `/oauth2/userinfo` and `/oauth2/introspect` therefore check the account on every call: tokens of a deleted or deactivated user are refused at once. Signing a user out everywhere (password change or reset, admin revoke-all, refresh-token reuse) also invalidates the access tokens, refresh tokens and pending authorization codes that go back to a sign-in or approval before it. They carry the generation of that sign-in, and the current one is stored with the user in PostgreSQL (`users.auth_generation`), in the same transaction as a password reset, so it holds even if Redis is down at that moment. A login or a refresh that was already under way with the old password is refused as well. A client that verifies tokens only locally, by signature, does not notice this until the token expires; it should call introspection when that matters.
 
 ### 14. Audit Log
 

@@ -10,6 +10,7 @@ import (
 
 	"github.com/redis/go-redis/v9"
 
+	"github.com/zerotrust/backend/internal/user"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
 )
 
@@ -21,8 +22,8 @@ type Handler struct {
 }
 
 type mfaService interface {
-	Setup(ctx context.Context, userID, email, currentCode string) (otpAuthURL, secret string, recoveryCodes []string, err error)
-	VerifyAndEnable(ctx context.Context, userID, code, candidate string) error
+	Setup(ctx context.Context, userID string, generation int64, email, currentCode string) (otpAuthURL, secret string, recoveryCodes []string, err error)
+	VerifyAndEnable(ctx context.Context, userID string, generation int64, code, candidate string) error
 	Disable(ctx context.Context, userID, code string) error
 	IsEnabled(ctx context.Context, userID string) (bool, error)
 	Validate(ctx context.Context, userID, code string) bool
@@ -115,8 +116,12 @@ func (h *Handler) Setup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "too_many_attempts")
 		return
 	}
-	otpAuthURL, secret, recoveryCodes, err := h.svc.Setup(r.Context(), claims.UserID, claims.Email, req.CurrentCode)
+	otpAuthURL, secret, recoveryCodes, err := h.svc.Setup(r.Context(), claims.UserID, claims.Generation, claims.Email, req.CurrentCode)
 	if err != nil {
+		if errors.Is(err, user.ErrSignedOut) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 		if errors.Is(err, ErrReplayUnavailable) {
 			writeError(w, http.StatusServiceUnavailable, "mfa_unavailable")
 			return
@@ -164,7 +169,11 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "too_many_attempts")
 		return
 	}
-	if err := h.svc.VerifyAndEnable(r.Context(), claims.UserID, req.Code, ""); err != nil {
+	if err := h.svc.VerifyAndEnable(r.Context(), claims.UserID, claims.Generation, req.Code, ""); err != nil {
+		if errors.Is(err, user.ErrSignedOut) {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 		recordMFAFailure(r.Context(), h.rdb, verifyFailKey)
 		writeError(w, http.StatusBadRequest, "invalid_code")
 		return
@@ -244,7 +253,7 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 // as recently MFA-verified for sensitive operations.
 func (h *Handler) StepUp(w http.ResponseWriter, r *http.Request) {
 	claims := authmw.ClaimsFrom(r.Context())
-	if claims == nil {
+	if claims == nil || claims.LoginID == "" { // no session a proof could belong to
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -278,13 +287,7 @@ func (h *Handler) StepUp(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	rt, err := r.Cookie("refresh_token")
-	if err != nil || rt.Value == "" {
-		writeError(w, http.StatusBadRequest, "invalid_request")
-		return
-	}
-
-	if err := authmw.MarkRecentMFACookie(r.Context(), h.rdb, claims.UserID, rt.Value, h.recentWindow); err != nil {
+	if err := authmw.MarkRecentMFA(r.Context(), h.rdb, claims, h.recentWindow); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}

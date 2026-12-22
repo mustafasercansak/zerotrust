@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/zerotrust/backend/pkg/middleware"
 )
@@ -195,6 +196,7 @@ type Handler struct {
 	repo        SettingsStore
 	cache       WriteObserver
 	callerCheck CallerCheck
+	writes      sync.Mutex
 }
 
 // SetCallerCheck makes Update refuse values that would lock the caller out.
@@ -204,7 +206,8 @@ func (h *Handler) SetCallerCheck(check CallerCheck) {
 
 type SettingsStore interface {
 	All(ctx context.Context) (map[string]string, error)
-	Set(ctx context.Context, key, value string) error
+	// Set stores the value and returns the one it replaced, "" if there was none.
+	Set(ctx context.Context, key, value string) (before string, err error)
 }
 
 func NewHandler(repo SettingsStore, cache WriteObserver) *Handler {
@@ -246,15 +249,18 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Without the old values the change is still made, only the record is poorer.
-	before, beforeErr := h.repo.All(r.Context())
+	// One change at a time: the cache must hear of the values in the order in
+	// which they were stored, or it would keep a replaced one.
+	h.writes.Lock()
+	defer h.writes.Unlock()
 	for k, v := range req {
-		if err := h.repo.Set(r.Context(), k, v); err != nil {
+		before, err := h.repo.Set(r.Context(), k, v)
+		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error")
 			return
 		}
-		if beforeErr != nil || before[k] != v {
-			middleware.SetAuditChange(r.Context(), k, auditValue(k, before[k]), auditValue(k, v))
+		if before != v {
+			middleware.SetAuditChange(r.Context(), k, auditValue(k, before), auditValue(k, v))
 		}
 		if h.cache != nil {
 			h.cache.Written(k, v)

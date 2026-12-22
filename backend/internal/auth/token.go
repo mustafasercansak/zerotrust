@@ -54,9 +54,18 @@ type Claims struct {
 
 	Confirmation *Confirmation `json:"cnf,omitempty"`
 
-	// AuthTime is when the user signed in (Unix seconds). It stays the same when
-	// the session is refreshed, unlike the issue time.
-	AuthTime int64 `json:"auth_time,omitempty"`
+	// LoginID names the sign-in this session token goes back to. It stays the same
+	// when the session is refreshed.
+	LoginID string `json:"sid,omitempty"`
+
+	// Generation is the user's auth generation at the sign-in; see
+	// user.User.AuthGeneration. Tokens issued before it existed count as 0, the
+	// generation of everybody who was not signed out everywhere since.
+	Generation int64 `json:"gen,omitempty"`
+
+	// SignedInAt is the time of the sign-in in Unix milliseconds. It stays the
+	// same when the session is refreshed, unlike the issue time.
+	SignedInAt int64 `json:"signed_in_ms,omitempty"`
 
 	jwt.RegisteredClaims
 }
@@ -65,8 +74,8 @@ type Claims struct {
 // claim existed only carry their issue time.
 func (c *Claims) AuthenticatedAt() time.Time {
 	switch {
-	case c.AuthTime > 0:
-		return time.Unix(c.AuthTime, 0)
+	case c.SignedInAt > 0:
+		return time.UnixMilli(c.SignedInAt)
 	case c.IssuedAt != nil:
 		return c.IssuedAt.Time
 	default:
@@ -102,12 +111,26 @@ type ServiceTokenResponse struct {
 	ExpiresIn   int64
 }
 
-// GenerateTokenPair issues the tokens of a user who signs in now.
-func GenerateTokenPair(ks *KeyStore, userID, email, locale string, roles, permissions []string, accessTTL time.Duration) (*TokenPair, error) {
-	return generateTokenPair(ks, userID, email, locale, roles, permissions, accessTTL, time.Now())
+// signIn identifies one sign-in of a user, from the login until the session ends.
+type signIn struct {
+	id         string
+	generation int64
+	at         time.Time
 }
 
-func generateTokenPair(ks *KeyStore, userID, email, locale string, roles, permissions []string, accessTTL time.Duration, authenticatedAt time.Time) (*TokenPair, error) {
+// newSignIn is a sign-in at this moment. The time is cut to what a token can
+// carry, so that the token and the database never disagree about it.
+func newSignIn(generation int64) signIn {
+	return signIn{id: uuid.NewString(), generation: generation, at: time.Now().Truncate(time.Millisecond)}
+}
+
+// GenerateTokenPair issues the tokens of a user who signs in now and was never
+// signed out everywhere.
+func GenerateTokenPair(ks *KeyStore, userID, email, locale string, roles, permissions []string, accessTTL time.Duration) (*TokenPair, error) {
+	return generateTokenPair(ks, userID, email, locale, roles, permissions, accessTTL, newSignIn(0))
+}
+
+func generateTokenPair(ks *KeyStore, userID, email, locale string, roles, permissions []string, accessTTL time.Duration, login signIn) (*TokenPair, error) {
 	now := time.Now()
 	claims := Claims{
 		UserID:      userID,
@@ -117,7 +140,9 @@ func generateTokenPair(ks *KeyStore, userID, email, locale string, roles, permis
 		Permissions: permissions,
 		SubType:     SubTypeUser,
 		TokenUse:    TokenUseSession,
-		AuthTime:    authenticatedAt.Unix(),
+		LoginID:     login.id,
+		Generation:  login.generation,
+		SignedInAt:  login.at.UnixMilli(),
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(now.Add(accessTTL)),

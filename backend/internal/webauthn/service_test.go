@@ -17,6 +17,7 @@ import (
 
 // memStore is an in-memory implementation of the store interface for tests.
 type memStore struct {
+	generation int64 // passed to the last Insert
 	data map[string][]byte         // credentialID -> JSON blob
 	user map[string][]string       // userID -> []credentialID
 	meta map[string]CredentialMeta // credentialID -> meta
@@ -30,7 +31,8 @@ func newMemStore() *memStore {
 	}
 }
 
-func (m *memStore) Insert(_ context.Context, userID, credentialID string, data []byte, signCount int64, name string) error {
+func (m *memStore) Insert(_ context.Context, userID string, generation int64, credentialID string, data []byte, signCount int64, name string) error {
+	m.generation = generation
 	m.data[credentialID] = data
 	m.user[userID] = append(m.user[userID], credentialID)
 	m.meta[credentialID] = CredentialMeta{ID: credentialID, Name: name, SignCount: signCount}
@@ -148,8 +150,11 @@ func TestRegisterThenLogin(t *testing.T) {
 		t.Fatalf("ParseAttestationOptions: %v", err)
 	}
 	attResponse := vwa.CreateAttestationResponse(rp, authenticator, cred, *attOpts)
-	if err := svc.FinishRegistration(ctx, userID, "user@example.com", "User", "My Passkey", []byte(attResponse)); err != nil {
+	if err := svc.FinishRegistration(ctx, userID, 5, "user@example.com", "User", "My Passkey", []byte(attResponse)); err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
+	}
+	if store.generation != 5 {
+		t.Errorf("stored for generation %d, want the one of the session", store.generation)
 	}
 	authenticator.AddCredential(cred)
 
@@ -282,7 +287,7 @@ func TestDiscoverableLogin_RoundTrip(t *testing.T) {
 		t.Fatalf("ParseAttestationOptions: %v", err)
 	}
 	attResponse := vwa.CreateAttestationResponse(rp, authenticator, cred, *attOpts)
-	if err := svc.FinishRegistration(ctx, userID, "user@example.com", "User", "My Passkey", []byte(attResponse)); err != nil {
+	if err := svc.FinishRegistration(ctx, userID, 0, "user@example.com", "User", "My Passkey", []byte(attResponse)); err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
 	}
 	authenticator.AddCredential(cred)
@@ -339,7 +344,7 @@ func TestFinishLogin_SessionSingleUse(t *testing.T) {
 	optsJSON, _ := svc.BeginRegistration(ctx, userID, "u@example.com", "U")
 	attOpts, _ := vwa.ParseAttestationOptions(string(optsJSON))
 	attResponse := vwa.CreateAttestationResponse(rp, authenticator, cred, *attOpts)
-	if err := svc.FinishRegistration(ctx, userID, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
+	if err := svc.FinishRegistration(ctx, userID, 0, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
 	}
 	authenticator.AddCredential(cred)
@@ -361,7 +366,7 @@ func TestFinishLogin_SessionSingleUse(t *testing.T) {
 func TestFinishRegistration_NoSession(t *testing.T) {
 	svc, _ := newTestService(t)
 	// No BeginRegistration call → no session stored.
-	err := svc.FinishRegistration(context.Background(), uuid.NewString(), "u@example.com", "U", "k", []byte(`{}`))
+	err := svc.FinishRegistration(context.Background(), uuid.NewString(), 0, "u@example.com", "U", "k", []byte(`{}`))
 	if !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("expected ErrSessionNotFound, got %v", err)
 	}
@@ -382,7 +387,7 @@ func TestFinishLogin_CloneWarningRejected(t *testing.T) {
 	optsJSON, _ := svc.BeginRegistration(ctx, userID, "u@example.com", "U")
 	attOpts, _ := vwa.ParseAttestationOptions(string(optsJSON))
 	attResponse := vwa.CreateAttestationResponse(rp, authenticator, cred, *attOpts)
-	if err := svc.FinishRegistration(ctx, userID, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
+	if err := svc.FinishRegistration(ctx, userID, 0, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
 	}
 	authenticator.AddCredential(cred)
@@ -472,7 +477,7 @@ func TestFinishRegistration_MalformedBody(t *testing.T) {
 	if _, err := svc.BeginRegistration(ctx, userID, "u@example.com", "U"); err != nil {
 		t.Fatalf("BeginRegistration: %v", err)
 	}
-	if err := svc.FinishRegistration(ctx, userID, "u@example.com", "U", "k", []byte(`{"not":"an attestation"}`)); err == nil {
+	if err := svc.FinishRegistration(ctx, userID, 0, "u@example.com", "U", "k", []byte(`{"not":"an attestation"}`)); err == nil {
 		t.Fatal("expected an error for a malformed attestation body")
 	}
 }
@@ -491,7 +496,7 @@ func TestFinishLogin_MalformedBody(t *testing.T) {
 	regJSON, _ := svc.BeginRegistration(ctx, userID, "u@example.com", "U")
 	attOpts, _ := vwa.ParseAttestationOptions(string(regJSON))
 	attResponse := vwa.CreateAttestationResponse(rp, authenticator, cred, *attOpts)
-	if err := svc.FinishRegistration(ctx, userID, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
+	if err := svc.FinishRegistration(ctx, userID, 0, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
 	}
 	authenticator.AddCredential(cred)
@@ -575,7 +580,7 @@ func TestHardwareAttestationEnforcement(t *testing.T) {
 		t.Fatalf("ParseAttestationOptions: %v", err)
 	}
 	attResponseNone := vwa.CreateAttestationResponse(rp, authenticatorNone, credNone, *attOpts)
-	err = svc.FinishRegistration(ctx, userID, "user@example.com", "User", "None Key", []byte(attResponseNone))
+	err = svc.FinishRegistration(ctx, userID, 0, "user@example.com", "User", "None Key", []byte(attResponseNone))
 	if !errors.Is(err, ErrHardwareAttestationRequired) {
 		t.Fatalf("expected ErrHardwareAttestationRequired for none/software attestation, got %v", err)
 	}
@@ -596,7 +601,7 @@ func TestHardwareAttestationEnforcement(t *testing.T) {
 		t.Fatalf("ParseAttestationOptions: %v", err)
 	}
 	attResponseSoftware := vwa.CreateAttestationResponse(rp, authenticatorSoftware, credSoftware, *attOpts2)
-	err = svc.FinishRegistration(ctx, userID, "user@example.com", "User", "Software Key", []byte(attResponseSoftware))
+	err = svc.FinishRegistration(ctx, userID, 0, "user@example.com", "User", "Software Key", []byte(attResponseSoftware))
 	if !errors.Is(err, ErrHardwareAttestationRequired) {
 		t.Fatalf("expected ErrHardwareAttestationRequired for self/software attestation, got %v", err)
 	}
@@ -608,7 +613,7 @@ func TestRenameCredential(t *testing.T) {
 	userID := uuid.NewString()
 
 	// Seed credential.
-	store.Insert(ctx, userID, "c1", []byte(`{}`), 0, "Old Key")
+	store.Insert(ctx, userID, 0, "c1", []byte(`{}`), 0, "Old Key")
 
 	// Empty name rejected.
 	if err := svc.RenameCredential(ctx, "c1", userID, "   "); err == nil || err.Error() != "name_cannot_be_empty" {
@@ -654,7 +659,7 @@ func TestFinishLogin_CeremoniesAreSeparate(t *testing.T) {
 	optsJSON, _ := svc.BeginRegistration(ctx, userID, "u@example.com", "U")
 	attOpts, _ := vwa.ParseAttestationOptions(string(optsJSON))
 	attResponse := vwa.CreateAttestationResponse(rp, authenticator, cred, *attOpts)
-	if err := svc.FinishRegistration(ctx, userID, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
+	if err := svc.FinishRegistration(ctx, userID, 0, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
 		t.Fatalf("FinishRegistration: %v", err)
 	}
 	authenticator.AddCredential(cred)

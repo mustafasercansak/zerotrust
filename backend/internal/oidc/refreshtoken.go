@@ -29,10 +29,10 @@ type OIDCRefreshSession struct {
 	ClientID string    `json:"client_id"`
 	Scopes   []string  `json:"scopes"`
 	AuthTime time.Time `json:"auth_time"`
-	// GrantedAt is when the user's authorization was given. Rotation keeps it, so
-	// a sign-out everywhere after it ends the whole chain, including a token that
-	// was being rotated at that moment.
-	GrantedAt time.Time `json:"granted_at"`
+	// Generation is the user's auth generation when the authorization was given.
+	// Rotation keeps it, so a sign-out everywhere after it ends the whole chain,
+	// including a token that was being rotated at that moment.
+	Generation int64 `json:"generation,omitempty"`
 	// FamilyID identifies the grant chain this token belongs to. All tokens
 	// derived from one authorization-code exchange share it; reuse of any
 	// consumed token revokes every live token in the family.
@@ -192,7 +192,7 @@ func (s *RefreshTokenStore) Delete(ctx context.Context, token string) error {
 // RevokeAllForUser deletes every OIDC refresh token belonging to userID.
 // Called whenever all of a user's sessions are revoked (password change,
 // admin revoke-all, token-reuse response) so OIDC grants die with them (#82).
-// Tokens that are missed here are refused by user.SignedOutSince.
+// Tokens that are missed here are refused because of their generation.
 func (s *RefreshTokenStore) RevokeAllForUser(ctx context.Context, userID string) error {
 	ukey := s.userKey(userID)
 	hashes, err := s.rdb.SMembers(ctx, ukey).Result()
@@ -208,14 +208,6 @@ func (s *RefreshTokenStore) RevokeAllForUser(ctx context.Context, userID string)
 		return s.rdb.Del(ctx, keys...).Err()
 	}
 	return s.rdb.Del(ctx, ukey).Err()
-}
-
-// grantedAt falls back to the sign-in time for tokens saved before GrantedAt existed.
-func (s *OIDCRefreshSession) grantedAt() time.Time {
-	if s.GrantedAt.IsZero() {
-		return s.AuthTime
-	}
-	return s.GrantedAt
 }
 
 func (s *RefreshTokenStore) hash(token string) string {

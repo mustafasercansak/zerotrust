@@ -20,13 +20,9 @@ type User struct {
 	CreatedAt            time.Time `db:"created_at"`
 	UpdatedAt            time.Time `db:"updated_at"`
 	Roles                []string
-	// SessionsRevokedAt is when the user was last signed out everywhere, nil if
-	// never. Only FindByID fills it.
-	SessionsRevokedAt *time.Time `db:"sessions_revoked_at"`
-}
-
-// SignedOutSince reports whether the user was signed out everywhere at or after
-// issued, which makes anything issued then worthless.
-func (u *User) SignedOutSince(issued time.Time) bool {
-	return u.SessionsRevokedAt != nil && !issued.After(*u.SessionsRevokedAt)
+	// AuthGeneration grows by one whenever the user is signed out everywhere, for
+	// example by a new password. Sessions, tokens and pending logins carry the
+	// generation they began in and are worthless in any other. Only FindByID and
+	// FindByEmail fill it.
+	AuthGeneration int64 `db:"auth_generation"`
 }

@@ -24,11 +24,10 @@ type Handler struct {
 
 type serviceAccountService interface {
 	Create(ctx context.Context, name, createdBy string, caller *auth.Claims, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error)
-	Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error)
-	Get(ctx context.Context, id string) (*ServiceAccount, error)
+	Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (before, after *ServiceAccount, err error)
 	List(ctx context.Context, p ListParams) (ListResult, error)
-	Revoke(ctx context.Context, id string) error
-	SetActive(ctx context.Context, id string, active bool) error
+	Revoke(ctx context.Context, id string) (deleted *ServiceAccount, err error)
+	SetActive(ctx context.Context, id string, active bool) (before bool, err error)
 	RotateSecret(ctx context.Context, id string, caller *auth.Claims, revokeOld bool) (*ServiceAccount, string, error)
 }
 
@@ -217,8 +216,7 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	caller := middleware.ClaimsFrom(r.Context())
-	before, beforeErr := h.svc.Get(r.Context(), id)
-	sa, err := h.svc.Update(r.Context(), id, req.Name, caller, req.Scopes, expiresAt, req.IsActive, req.DPoPRequired)
+	before, sa, err := h.svc.Update(r.Context(), id, req.Name, caller, req.Scopes, expiresAt, req.IsActive, req.DPoPRequired)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrNameTaken):
@@ -234,9 +232,7 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if beforeErr == nil {
-		auditChanges(r.Context(), before, sa)
-	}
+	auditChanges(r.Context(), before, sa)
 	h.hub.Broadcast()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -246,19 +242,18 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/v1/admin/service-accounts/{id} — permanently removes the account
 func (h *Handler) Revoke(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if before, err := h.svc.Get(r.Context(), id); err == nil {
-		// The row is gone afterwards, so the record keeps what it was.
-		if extras := middleware.AuditExtrasFrom(r.Context()); extras != nil {
-			extras.Set("deleted", map[string]any{"name": before.Name, "client_id": before.ClientID, "scopes": before.Scopes})
-		}
-	}
-	if err := h.svc.Revoke(r.Context(), id); err != nil {
+	deleted, err := h.svc.Revoke(r.Context(), id)
+	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
+	}
+	// The row is gone, so the record keeps what it was.
+	if extras := middleware.AuditExtrasFrom(r.Context()); extras != nil {
+		extras.Set("deleted", map[string]any{"name": deleted.Name, "client_id": deleted.ClientID, "scopes": deleted.Scopes})
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -273,8 +268,8 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	before, beforeErr := h.svc.Get(r.Context(), id)
-	if err := h.svc.SetActive(r.Context(), id, req.IsActive); err != nil {
+	before, err := h.svc.SetActive(r.Context(), id, req.IsActive)
+	if err != nil {
 		if errors.Is(err, ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found")
 			return
@@ -282,9 +277,7 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}
-	if beforeErr == nil {
-		middleware.SetAuditChange(r.Context(), "is_active", before.IsActive, req.IsActive)
-	}
+	middleware.SetAuditChange(r.Context(), "is_active", before, req.IsActive)
 	w.WriteHeader(http.StatusNoContent)
 }
 

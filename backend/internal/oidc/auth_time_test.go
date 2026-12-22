@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/google/uuid"
 	"github.com/zerotrust/backend/internal/auth"
 )
 
@@ -17,8 +18,14 @@ import (
 // sign-in at the given time.
 func (f *accessFixture) sessionToken(t *testing.T, signedIn time.Time) string {
 	t.Helper()
+	return f.tokenOfLogin(t, uuid.NewString(), signedIn)
+}
+
+func (f *accessFixture) tokenOfLogin(t *testing.T, loginID string, signedIn time.Time) string {
+	t.Helper()
 	token, err := f.ks.Sign(auth.Claims{
-		UserID: f.user.ID, SubType: auth.SubTypeUser, TokenUse: auth.TokenUseSession, AuthTime: signedIn.Unix(),
+		UserID: f.user.ID, SubType: auth.SubTypeUser, TokenUse: auth.TokenUseSession,
+		LoginID: loginID, SignedInAt: signedIn.UnixMilli(), Generation: f.user.AuthGeneration,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID: "jti", IssuedAt: jwt.NewNumericDate(time.Now()), ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Minute)),
 		},
@@ -96,8 +103,15 @@ func TestIDToken_AuthTimeIsTheSignIn(t *testing.T) {
 	f := newAccessFixture(t)
 	f.svc.clientRepo = &openIDClientRepo{stubClientRepo{redirectURIs: []string{"http://localhost/cb"}}}
 	signedIn := time.Now().Add(-25 * time.Minute)
-	code, err := f.svc.CreateAuthCodeSession(context.Background(), f.user.ID, "stub-client", "http://localhost/cb",
-		[]string{"openid"}, pkceChallenge, "S256", "", signedIn)
+	req := &AuthRequest{
+		UserID: f.user.ID, ClientID: "stub-client", RedirectURI: "http://localhost/cb",
+		Scopes: []string{"openid"}, CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256",
+	}
+	id, err := f.h.requests.Save(context.Background(), req)
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	code, err := f.svc.CreateAuthCode(context.Background(), id, req, &auth.Claims{UserID: f.user.ID, SignedInAt: signedIn.UnixMilli()})
 	if err != nil {
 		t.Fatalf("code: %v", err)
 	}

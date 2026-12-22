@@ -38,14 +38,16 @@ type AuthRequest struct {
 	CodeChallengeMethod string    `json:"code_challenge_method,omitempty"`
 	Nonce               string    `json:"nonce,omitempty"`
 	State               string    `json:"state,omitempty"`
-	AuthTime            time.Time `json:"auth_time"` // sign-in that satisfied prompt and max_age
+	LoginID             string    `json:"login_id,omitempty"` // sign-in that satisfied prompt and max_age
+	AuthTime            time.Time `json:"auth_time"`          // and when it was
 }
 
 // answeredBy reports whether the consent comes from the user who made the
-// request, signed in at least as recently, and shows what was asked for.
+// request, with the same or a later sign-in, and shows what was asked for.
 func (a *AuthRequest) answeredBy(claims *auth.Claims, clientID string, scopes []string) bool {
+	sameLogin := claims.LoginID != "" && claims.LoginID == a.LoginID
 	return a.UserID == claims.UserID &&
-		claims.AuthenticatedAt().Unix() >= a.AuthTime.Unix() &&
+		(sameLogin || !claims.AuthenticatedAt().Before(a.AuthTime)) &&
 		a.ClientID == clientID &&
 		slices.Equal(a.Scopes, scopes)
 }
@@ -81,6 +83,18 @@ func (s *AuthRequestStore) Peek(ctx context.Context, id string) (*AuthRequest, e
 	return &req, nil
 }
 
+// answerWithCode replaces a pending request by the authorization code that
+// answers it, in one step: one consent gives one code, and a consent whose code
+// was not stored can be given again. The second condition lets a command pass that
+// is repeated because its reply was lost.
+var answerWithCode = redis.NewScript(`
+if redis.call('DEL', KEYS[1]) == 0 and redis.call('EXISTS', KEYS[2]) == 0 then
+	return 0
+end
+redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[2])
+return 1
+`)
+
 // Consume uses the request up. Only one caller succeeds.
 func (s *AuthRequestStore) Consume(ctx context.Context, id string) error {
 	deleted, err := s.rdb.Del(ctx, authRequestKey(id)).Result()
@@ -93,20 +107,33 @@ func (s *AuthRequestStore) Consume(ctx context.Context, id string) error {
 // reauthentication records that a request was sent to the login page because the
 // client asked for a new sign-in.
 type reauthentication struct {
-	Since   int64  `json:"since"`
-	Request string `json:"request"`
+	Since   time.Time `json:"since"`
+	LoginID string    `json:"login_id,omitempty"` // sign-in the browser had, if any
+	Request string    `json:"request"`
+}
+
+// completedBy reports whether the sign-in of claims is a new one. The time rules
+// out every older sign-in, also one from another browser; the login ID rules out
+// the one the user was sent away with, whatever the clock says.
+func (re *reauthentication) completedBy(claims *auth.Claims) bool {
+	return claims.LoginID != "" && claims.LoginID != re.LoginID &&
+		!claims.AuthenticatedAt().Before(re.Since.Truncate(time.Millisecond))
 }
 
 // SaveReauth starts a re-authentication for the request with the given query and
-// returns its ID.
-func (s *AuthRequestStore) SaveReauth(ctx context.Context, query url.Values) (string, error) {
-	return s.save(ctx, reauthKey, reauthentication{Since: time.Now().Unix(), Request: requestDigest(query)}, reauthTTL)
+// returns its ID. claims are those of the current session, nil without one.
+func (s *AuthRequestStore) SaveReauth(ctx context.Context, query url.Values, claims *auth.Claims) (string, error) {
+	re := reauthentication{Since: time.Now(), Request: requestDigest(query)}
+	if claims != nil {
+		re.LoginID = claims.LoginID
+	}
+	return s.save(ctx, reauthKey, re, reauthTTL)
 }
 
-// TakeReauth reports whether signedIn completes the re-authentication named in
-// query, and uses it up. It counts for one passage of the same request, so a
-// client cannot declare an older sign-in to be the new one.
-func (s *AuthRequestStore) TakeReauth(ctx context.Context, query url.Values, signedIn time.Time) bool {
+// TakeReauth reports whether the sign-in of claims completes the
+// re-authentication named in query, and uses it up. It counts for one passage of
+// the same request, so a client cannot declare an older sign-in to be the new one.
+func (s *AuthRequestStore) TakeReauth(ctx context.Context, query url.Values, claims *auth.Claims) bool {
 	id := query.Get(reauthParam)
 	if id == "" {
 		return false
@@ -116,7 +143,7 @@ func (s *AuthRequestStore) TakeReauth(ctx context.Context, query url.Values, sig
 		return false
 	}
 	var re reauthentication
-	if err := json.Unmarshal(raw, &re); err != nil || re.Request != requestDigest(query) || signedIn.Unix() < re.Since {
+	if err := json.Unmarshal(raw, &re); err != nil || re.Request != requestDigest(query) || !re.completedBy(claims) {
 		return false
 	}
 	deleted, err := s.rdb.Del(ctx, reauthKey(id)).Result()

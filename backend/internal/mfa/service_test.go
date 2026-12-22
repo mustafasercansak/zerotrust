@@ -37,13 +37,13 @@ func (s *stubStore) IsEnabled(_ context.Context, _ string) (bool, error) {
 	return s.enabled, s.enabledErr
 }
 
-func (s *stubStore) UpsertPending(_ context.Context, _, enc string, pendingCodes []string) error {
+func (s *stubStore) UpsertPending(_ context.Context, _ string, _ int64, enc string, pendingCodes []string) error {
 	s.pendingEnc = enc
 	s.pendingCodes = pendingCodes
 	return s.upsertErr
 }
 
-func (s *stubStore) Enable(_ context.Context, _, pendingEnc string) error {
+func (s *stubStore) Enable(_ context.Context, _ string, _ int64, pendingEnc string) error {
 	s.enabledWith = pendingEnc
 	s.enableCalled = true
 	s.recoveryCodes = s.pendingCodes
@@ -142,7 +142,7 @@ func TestSetup_FirstTime(t *testing.T) {
 	stub := &stubStore{enabled: false}
 	svc := &Service{repo: stub, encKey: testKey()}
 
-	url, secret, recoveryCodes, err := svc.Setup(context.Background(), "user1", "user1@example.com", "")
+	url, secret, recoveryCodes, err := svc.Setup(context.Background(), "user1", 0, "user1@example.com", "")
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -166,7 +166,7 @@ func TestSetup_MFAEnabled_EmptyCode(t *testing.T) {
 	stub := &stubStore{enabled: true, secretEnc: encryptSecret(t, key, totpSecret)}
 	svc := &Service{repo: stub, encKey: key}
 
-	_, _, _, err := svc.Setup(context.Background(), "user1", "user1@example.com", "")
+	_, _, _, err := svc.Setup(context.Background(), "user1", 0, "user1@example.com", "")
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -182,7 +182,7 @@ func TestSetup_MFAEnabled_WrongCode(t *testing.T) {
 	stub := &stubStore{enabled: true, secretEnc: encryptSecret(t, key, totpSecret)}
 	svc := &Service{repo: stub, encKey: key}
 
-	_, _, _, err := svc.Setup(context.Background(), "user1", "user1@example.com", "000000")
+	_, _, _, err := svc.Setup(context.Background(), "user1", 0, "user1@example.com", "000000")
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -201,7 +201,7 @@ func TestSetup_MFAEnabled_CorrectCode(t *testing.T) {
 
 	originalSecretEnc := stub.secretEnc
 
-	url, secret, recoveryCodes, err := svc.Setup(context.Background(), "user1", "user1@example.com", currentCode)
+	url, secret, recoveryCodes, err := svc.Setup(context.Background(), "user1", 0, "user1@example.com", currentCode)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -229,7 +229,7 @@ func TestVerifyAndEnable_ValidCode(t *testing.T) {
 	stub := &stubStore{pendingEnc: encryptSecret(t, key, totpSecret)}
 	svc := &Service{repo: stub, encKey: key}
 
-	if err := svc.VerifyAndEnable(context.Background(), "user1", code, ""); err != nil {
+	if err := svc.VerifyAndEnable(context.Background(), "user1", 0, code, ""); err != nil {
 		t.Errorf("unexpected error: %v", err)
 	}
 	if !stub.enableCalled {
@@ -244,7 +244,7 @@ func TestVerifyAndEnable_WrongCode(t *testing.T) {
 	stub := &stubStore{pendingEnc: encryptSecret(t, key, totpSecret)}
 	svc := &Service{repo: stub, encKey: key}
 
-	err := svc.VerifyAndEnable(context.Background(), "user1", "000000", "")
+	err := svc.VerifyAndEnable(context.Background(), "user1", 0, "000000", "")
 	if err == nil {
 		t.Fatal("expected error, got nil")
 	}
@@ -258,7 +258,7 @@ func TestVerifyAndEnable_NoPending(t *testing.T) {
 	stub := &stubStore{} // pendingEnc is empty → PendingSecretEnc returns ErrNotFound
 	svc := &Service{repo: stub, encKey: testKey()}
 
-	if err := svc.VerifyAndEnable(context.Background(), "user1", "123456", ""); err == nil {
+	if err := svc.VerifyAndEnable(context.Background(), "user1", 0, "123456", ""); err == nil {
 		t.Fatal("expected error, got nil")
 	}
 }
@@ -272,7 +272,7 @@ func TestRecoveryCodes_ValidationAndSingleUse(t *testing.T) {
 	svc := &Service{repo: stub, encKey: key}
 
 	// 1. Run Setup to generate pending secret and recovery codes
-	_, _, rawCodes, err := svc.Setup(context.Background(), "user1", "user1@example.com", "")
+	_, _, rawCodes, err := svc.Setup(context.Background(), "user1", 0, "user1@example.com", "")
 	if err != nil {
 		t.Fatalf("setup failed: %v", err)
 	}
@@ -280,7 +280,7 @@ func TestRecoveryCodes_ValidationAndSingleUse(t *testing.T) {
 	// 2. Enable MFA (VerifyAndEnable will promote the pending codes to active recovery codes)
 	stub.pendingEnc = encryptSecret(t, key, totpSecret)
 	code, _ := totp.GenerateCode(totpSecret, time.Now())
-	if err := svc.VerifyAndEnable(context.Background(), "user1", code, ""); err != nil {
+	if err := svc.VerifyAndEnable(context.Background(), "user1", 0, code, ""); err != nil {
 		t.Fatalf("verify and enable failed: %v", err)
 	}
 
@@ -397,7 +397,7 @@ func TestUnknownFactorStateIsAnError(t *testing.T) {
 	if _, err := svc.IsEnabled(context.Background(), "user1"); !errors.Is(err, down) {
 		t.Errorf("IsEnabled err=%v want the store error", err)
 	}
-	if _, _, _, err := svc.Setup(context.Background(), "user1", "user1@example.com", ""); !errors.Is(err, down) {
+	if _, _, _, err := svc.Setup(context.Background(), "user1", 0, "user1@example.com", ""); !errors.Is(err, down) {
 		t.Errorf("Setup err=%v want the store error", err)
 	}
 	if stub.pendingEnc != "" {
@@ -415,11 +415,11 @@ func TestVerifyAndEnable_OnlyTheShownCandidate(t *testing.T) {
 	stub := &stubStore{}
 	svc := &Service{repo: stub, encKey: testKey()}
 
-	_, first, _, err := svc.Setup(ctx, "user1", "user1@example.com", "")
+	_, first, _, err := svc.Setup(ctx, "user1", 0, "user1@example.com", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, second, _, err := svc.Setup(ctx, "user1", "user1@example.com", "")
+	_, second, _, err := svc.Setup(ctx, "user1", 0, "user1@example.com", "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -428,13 +428,13 @@ func TestVerifyAndEnable_OnlyTheShownCandidate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := svc.VerifyAndEnable(ctx, "user1", code, auth.TOTPCandidate(first)); !errors.Is(err, ErrSetupReplaced) {
+	if err := svc.VerifyAndEnable(ctx, "user1", 0, code, auth.TOTPCandidate(first)); !errors.Is(err, ErrSetupReplaced) {
 		t.Errorf("replaced setup: err=%v want ErrSetupReplaced", err)
 	}
 	if stub.enableCalled {
 		t.Fatal("the replaced setup activated another secret")
 	}
-	if err := svc.VerifyAndEnable(ctx, "user1", code, auth.TOTPCandidate(second)); err != nil {
+	if err := svc.VerifyAndEnable(ctx, "user1", 0, code, auth.TOTPCandidate(second)); err != nil {
 		t.Errorf("current setup: %v", err)
 	}
 	if stub.enabledWith != stub.pendingEnc {
@@ -523,7 +523,7 @@ func TestValidateFailsWhenRecoveryCodeCannotBeConsumed(t *testing.T) {
 	stub := &stubStore{consumeErr: ErrNotFound}
 	svc := &Service{repo: stub, encKey: key}
 
-	_, _, rawCodes, err := svc.Setup(context.Background(), "user1", "user1@example.com", "")
+	_, _, rawCodes, err := svc.Setup(context.Background(), "user1", 0, "user1@example.com", "")
 	if err != nil {
 		t.Fatalf("setup failed: %v", err)
 	}

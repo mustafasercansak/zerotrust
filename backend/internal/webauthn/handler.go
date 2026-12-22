@@ -5,20 +5,20 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/redis/go-redis/v9"
 	"github.com/zerotrust/backend/internal/auth"
+	"github.com/zerotrust/backend/internal/user"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
 )
 
 // service is the subset of *Service used by registration/management endpoints.
 type service interface {
 	BeginRegistration(ctx context.Context, userID, name, displayName string) (json.RawMessage, error)
-	FinishRegistration(ctx context.Context, userID, name, displayName, credName string, responseBody []byte) error
+	FinishRegistration(ctx context.Context, userID string, generation int64, name, displayName, credName string, responseBody []byte) error
 	ListCredentials(ctx context.Context, userID string) ([]CredentialMeta, error)
 	DeleteCredential(ctx context.Context, id, userID string) error
 	RenameCredential(ctx context.Context, id, userID, name string) error
@@ -98,7 +98,7 @@ func (h *Handler) RegisterFinish(w http.ResponseWriter, r *http.Request) {
 		name = string([]rune(name)[:100])
 	}
 
-	err := h.svc.FinishRegistration(r.Context(), claims.UserID, claims.Email, claims.Email, name, req.Credential)
+	err := h.svc.FinishRegistration(r.Context(), claims.UserID, claims.Generation, claims.Email, claims.Email, name, req.Credential)
 	switch {
 	case err == nil:
 		if h.notif != nil {
@@ -108,6 +108,8 @@ func (h *Handler) RegisterFinish(w http.ResponseWriter, r *http.Request) {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]bool{"ok": true})
+	case errors.Is(err, user.ErrSignedOut):
+		writeError(w, http.StatusUnauthorized, "unauthorized")
 	case errors.Is(err, ErrCredentialInUse):
 		writeError(w, http.StatusConflict, "credential_already_registered")
 	case errors.Is(err, ErrSessionNotFound):
@@ -119,18 +121,18 @@ func (h *Handler) RegisterFinish(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// stepUpCeremony ties a confirmation to the session it was started in. The time of
-// the sign-in stays the same when the session is refreshed between the two calls,
-// unlike its tokens.
+// stepUpCeremony ties a confirmation to the session it was started in. The login
+// ID stays the same when the session is refreshed between the two calls, unlike
+// its tokens.
 func stepUpCeremony(claims *auth.Claims) string {
-	return "step-up:" + strconv.FormatInt(claims.AuthenticatedAt().Unix(), 10)
+	return "step-up:" + claims.LoginID
 }
 
 // POST /api/v1/webauthn/step-up/begin — start confirming the signed-in user with
 // one of their passkeys before a sensitive action.
 func (h *Handler) StepUpBegin(w http.ResponseWriter, r *http.Request) {
 	claims := authmw.ClaimsFrom(r.Context())
-	if claims == nil {
+	if claims == nil || claims.LoginID == "" { // no session a proof could belong to
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -151,7 +153,7 @@ func (h *Handler) StepUpBegin(w http.ResponseWriter, r *http.Request) {
 // Body: {"credential":{...assertion response...},"reason":"..."}
 func (h *Handler) StepUpFinish(w http.ResponseWriter, r *http.Request) {
 	claims := authmw.ClaimsFrom(r.Context())
-	if claims == nil {
+	if claims == nil || claims.LoginID == "" {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
@@ -163,8 +165,7 @@ func (h *Handler) StepUpFinish(w http.ResponseWriter, r *http.Request) {
 		Credential json.RawMessage `json:"credential"`
 		Reason     string          `json:"reason,omitempty"`
 	}
-	rt, cookieErr := r.Cookie("refresh_token")
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Credential) == 0 || cookieErr != nil || rt.Value == "" {
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Credential) == 0 {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
@@ -182,7 +183,7 @@ func (h *Handler) StepUpFinish(w http.ResponseWriter, r *http.Request) {
 			extras.Set("step_up_for", req.Reason)
 		}
 	}
-	if err := authmw.MarkRecentMFACookie(r.Context(), h.rdb, claims.UserID, rt.Value, h.stepUpWindow); err != nil {
+	if err := authmw.MarkRecentMFA(r.Context(), h.rdb, claims, h.stepUpWindow); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}

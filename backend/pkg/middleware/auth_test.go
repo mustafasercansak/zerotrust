@@ -91,7 +91,13 @@ func TestAuthenticate(t *testing.T) {
 		t.Errorf("expected 200 for valid token, got %d", rr3.Code)
 	}
 
-	sessionRepo.Create(ctx, u.ID, "session1", "127.0.0.1", "test", nil, time.Now().Add(time.Hour))
+	err = sessionRepo.Create(ctx, auth.NewSession{
+		UserID: u.ID, TokenHash: "session1", IP: "127.0.0.1", UserAgent: "test", ExpiresAt: time.Now().Add(time.Hour),
+		LoginID: "00000000-0000-4000-8000-000000000001", AuthenticatedAt: time.Now(),
+	})
+	if err != nil {
+		t.Fatalf("create session: %v", err)
+	}
 
 	req4 := httptest.NewRequest("GET", "/", nil)
 	req4.Header.Set("Authorization", "Bearer "+tokenPair.AccessToken)
@@ -201,7 +207,7 @@ func TestCAE(t *testing.T) {
 	pool.Exec(ctx, "UPDATE users SET is_active = true WHERE id = $1", u.ID)
 
 	// 3. Changed user roles immediately rejects request
-	err = userSvc.SetRoles(ctx, u.ID, []string{"admin"})
+	_, err = userSvc.SetRoles(ctx, u.ID, []string{"admin"})
 	if err != nil {
 		t.Fatalf("failed to update user roles: %v", err)
 	}

@@ -803,13 +803,13 @@ func (s *stubClientRepo) RotateSecret(_ context.Context, _ string) (string, erro
 
 // Helpers/Fakes
 type mockSessionRepo struct{}
-func (m *mockSessionRepo) Create(ctx context.Context, userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) error {
+func (m *mockSessionRepo) Create(ctx context.Context, _ auth.NewSession) error {
 	return nil
 }
 func (m *mockSessionRepo) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
 	return nil
 }
-func (m *mockSessionRepo) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (m *mockSessionRepo) RotateSession(ctx context.Context, oldHash string, generate func(current auth.StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	return nil
 }
 func (m *mockSessionRepo) Revoke(ctx context.Context, hash string) error {

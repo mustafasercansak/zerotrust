@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -23,9 +22,9 @@ type AuthCodeSession struct {
 	CodeChallengeMethod string    `json:"code_challenge_method,omitempty"`
 	Nonce               string    `json:"nonce,omitempty"`
 	AuthTime            time.Time `json:"auth_time"`
-	// IssuedAt is when the code was created; a sign-out everywhere after it
-	// makes the code worthless.
-	IssuedAt time.Time `json:"issued_at"`
+	// Generation is the auth generation of the session that gave the consent; a
+	// sign-out everywhere after it makes the code worthless.
+	Generation int64 `json:"generation,omitempty"`
 }
 
 type AuthCodeStore struct {
@@ -46,13 +45,28 @@ func (s *AuthCodeStore) Save(ctx context.Context, session *AuthCodeSession) erro
 		return err
 	}
 
-	key := fmt.Sprintf("oauth2:code:%s", session.Code)
-	return s.rdb.Set(ctx, key, data, s.ttl).Err()
+	return s.rdb.Set(ctx, authCodeKey(session.Code), data, s.ttl).Err()
 }
 
+// SaveAnswer stores the code and uses up the pending request it answers. Either
+// both happen or neither. ErrAuthRequestInvalid means the request is gone.
+func (s *AuthCodeStore) SaveAnswer(ctx context.Context, requestID string, session *AuthCodeSession) error {
+	data, err := json.Marshal(session)
+	if err != nil {
+		return err
+	}
+	stored, err := answerWithCode.Run(ctx, s.rdb,
+		[]string{authRequestKey(requestID), authCodeKey(session.Code)}, data, s.ttl.Milliseconds()).Int()
+	if err == nil && stored == 0 {
+		return ErrAuthRequestInvalid
+	}
+	return err
+}
+
+func authCodeKey(code string) string { return "oauth2:code:" + code }
+
 func (s *AuthCodeStore) GetAndConsume(ctx context.Context, code string) (*AuthCodeSession, error) {
-	key := fmt.Sprintf("oauth2:code:%s", code)
-	val, err := s.rdb.GetDel(ctx, key).Result()
+	val, err := s.rdb.GetDel(ctx, authCodeKey(code)).Result()
 	if err != nil {
 		if errors.Is(err, redis.Nil) {
 			return nil, ErrAuthCodeNotFound
@@ -66,12 +80,4 @@ func (s *AuthCodeStore) GetAndConsume(ctx context.Context, code string) (*AuthCo
 	}
 
 	return &session, nil
-}
-
-// issuedAt falls back to the sign-in time for codes saved before IssuedAt existed.
-func (s *AuthCodeSession) issuedAt() time.Time {
-	if s.IssuedAt.IsZero() {
-		return s.AuthTime
-	}
-	return s.IssuedAt
 }

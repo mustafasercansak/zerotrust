@@ -68,10 +68,12 @@ type MFAChecker interface {
 	// step-up checks: it rejects when the replay-protection store is
 	// unavailable instead of silently disabling single-use enforcement (#102).
 	ValidateStepUp(ctx context.Context, userID, code string) bool
-	Setup(ctx context.Context, userID, email, currentCode string) (string, string, []string, error)
+	// Setup and VerifyAndEnable fail with user.ErrSignedOut, and change nothing,
+	// when generation is no longer the user's.
+	Setup(ctx context.Context, userID string, generation int64, email, currentCode string) (string, string, []string, error)
 	// VerifyAndEnable activates the pending TOTP secret. candidate, when not
 	// empty, is the TOTPCandidate of the only secret that may be activated.
-	VerifyAndEnable(ctx context.Context, userID, code, candidate string) error
+	VerifyAndEnable(ctx context.Context, userID string, generation int64, code, candidate string) error
 }
 
 // WebAuthnVerifier is implemented by webauthn.Service and injected into
@@ -92,16 +94,42 @@ type WebAuthnVerifier interface {
 	FinishDiscoverableLogin(ctx context.Context, ceremonyID string, responseBody []byte) (string, error)
 }
 
+// NewSession is the session a finished login asks the store for.
+type NewSession struct {
+	UserID     string
+	TokenHash  string
+	IP         string // host:port or bare host
+	UserAgent  string
+	DeviceInfo map[string]string
+	ExpiresAt  time.Time
+
+	LoginID         string
+	Generation      int64 // the user's auth generation when the login began
+	AuthenticatedAt time.Time
+}
+
+// StoredSession is what a refresh needs to know about the session it renews.
+// The renewed session keeps everything except LastActiveAt.
+type StoredSession struct {
+	UserID          string
+	LastActiveAt    time.Time
+	ExpiresAt       time.Time
+	LoginID         string
+	Generation      int64
+	AuthenticatedAt time.Time
+}
+
 // SessionStore persists refresh-token sessions.
 // Defined here to keep auth self-contained; implemented by session.Repository.
 type SessionStore interface {
-	Create(ctx context.Context, userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) error
+	// Create stores the session only while the user is active and still in its
+	// generation, checked in the same transaction; otherwise it returns
+	// user.ErrSignedOut.
+	Create(ctx context.Context, s NewSession) error
 	RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error
-	// RotateSession revokes the old session and atomically creates a new one.
-	// generate is called under a row lock with the owning userID, the old
-	// session's last-active timestamp, its fixed absolute expiry and the time the
-	// user signed in; the new session keeps the last two.
-	RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error
+	// RotateSession revokes the old session and atomically creates a new one,
+	// under the same condition as Create. generate is called under a row lock.
+	RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error
 	Revoke(ctx context.Context, hash string) error
 	// EvictExcessSessions keeps the `keep` most-recently-active sessions and
 	// revokes the rest. Call with keep = maxAllowed-1 before creating a new
@@ -270,7 +298,6 @@ func (s *Service) ConfigureWebAuthn(v WebAuthnVerifier) {
 // it returns a full TokenPair.
 func (s *Service) Login(ctx context.Context, email, password, ip, ua string, deviceInfo map[string]string) (*LoginResult, error) {
 	email = user.NormalizeEmail(email)
-	started := time.Now()
 
 	if s.settings != nil {
 		if allowlist := s.settings.GetString(ctx, "ip_allowlist", ""); !isIPAllowed(ip, allowlist) {
@@ -376,7 +403,7 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 			return nil, err
 		}
 
-		pending := pendingLogin{UID: u.ID, IP: ip, UA: ua, DeviceInfo: deviceInfo, StartedAt: started}
+		pending := pendingLogin{UID: u.ID, IP: ip, UA: ua, DeviceInfo: deviceInfo, Generation: u.AuthGeneration}
 		ttl := mfaPendingTTL
 		if forceTOTPSetup {
 			// The password alone must not be enough to choose the second factor:
@@ -416,7 +443,7 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 	// add up to a lockout.
 	s.clearFailedAttempts(ctx, email, ip)
 
-	pair, err := s.completeLogin(ctx, u, started, ip, ua, deviceInfo, riskScore > 0)
+	pair, err := s.completeLogin(ctx, u, ip, ua, deviceInfo, riskScore > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -755,13 +782,24 @@ type pendingLogin struct {
 	IP         string            `json:"ip"`
 	UA         string            `json:"ua"`
 	DeviceInfo map[string]string `json:"device_info"`
-	// StartedAt is when the password was presented; see completeLogin.
-	StartedAt time.Time `json:"started_at"`
+	// Generation is the user's auth generation when the password was checked.
+	Generation int64 `json:"generation,omitempty"`
 	// EnrollCodeHash is set while the emailed code has not been entered yet.
 	EnrollCodeHash string `json:"enroll_code_hash,omitempty"`
 	// EnrollCandidate is set once a TOTP secret was shown and names that secret;
 	// the first valid code then activates it, and no other one.
 	EnrollCandidate string `json:"enroll_candidate,omitempty"`
+}
+
+// pendingUser returns the user of a pending login. A login that began before the
+// user was signed out everywhere is over: the password that was checked may be
+// the old one. Nothing may be changed in its name, so this comes first.
+func (s *Service) pendingUser(ctx context.Context, p pendingLogin) (*user.User, error) {
+	u, err := s.users.FindByID(ctx, p.UID)
+	if err != nil || !u.IsActive || u.AuthGeneration != p.Generation {
+		return nil, ErrInvalidCredentials
+	}
+	return u, nil
 }
 
 // TOTPCandidate names a TOTP secret that waits for its first code, without
@@ -817,9 +855,9 @@ func (s *Service) MFAEnroll(ctx context.Context, pendingToken, emailCode string)
 	if err := json.Unmarshal([]byte(raw), &p); err != nil || p.EnrollCodeHash == "" {
 		return nil, ErrInvalidCredentials
 	}
-	u, err := s.users.FindByID(ctx, p.UID)
-	if err != nil || !u.IsActive {
-		return nil, ErrInvalidCredentials
+	u, err := s.pendingUser(ctx, p)
+	if err != nil {
+		return nil, err
 	}
 	if err := s.checkLockout(ctx, u.Email, p.IP); err != nil {
 		return nil, err
@@ -831,7 +869,10 @@ func (s *Service) MFAEnroll(ctx context.Context, pendingToken, emailCode string)
 	}
 
 	// Setup refuses when a factor was enabled in the meantime.
-	url, secret, recoveryCodes, err := s.mfa.Setup(ctx, u.ID, u.Email, "")
+	url, secret, recoveryCodes, err := s.mfa.Setup(ctx, u.ID, p.Generation, u.Email, "")
+	if errors.Is(err, user.ErrSignedOut) {
+		return nil, ErrInvalidCredentials
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -885,14 +926,13 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 		return nil, ErrInvalidCredentials
 	}
 
-	userID := m.UID
 	if s.mfa == nil {
 		return nil, ErrInvalidCredentials
 	}
 
-	u, err := s.users.FindByID(ctx, userID)
-	if err != nil || !u.IsActive {
-		return nil, ErrInvalidCredentials
+	u, err := s.pendingUser(ctx, m)
+	if err != nil {
+		return nil, err
 	}
 	// Several pending logins can be collected before the first wrong code.
 	if err := s.checkLockout(ctx, u.Email, m.IP); err != nil {
@@ -901,9 +941,13 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 
 	var codeOK bool
 	if m.EnrollCandidate != "" {
-		codeOK = s.mfa.VerifyAndEnable(ctx, userID, totpCode, m.EnrollCandidate) == nil
+		err := s.mfa.VerifyAndEnable(ctx, u.ID, m.Generation, totpCode, m.EnrollCandidate)
+		if errors.Is(err, user.ErrSignedOut) {
+			return nil, ErrInvalidCredentials // not a wrong code
+		}
+		codeOK = err == nil
 	} else {
-		codeOK = s.mfa.Validate(ctx, userID, totpCode)
+		codeOK = s.mfa.Validate(ctx, u.ID, totpCode)
 	}
 	if !codeOK {
 		s.recordFailedAttempt(ctx, u.Email, m.IP)
@@ -911,7 +955,7 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 	}
 	s.clearFailedAttempts(ctx, u.Email, m.IP)
 
-	return s.completeLogin(ctx, u, m.StartedAt, m.IP, m.UA, m.DeviceInfo, false)
+	return s.completeLogin(ctx, u, m.IP, m.UA, m.DeviceInfo, false)
 }
 
 func loginCeremony(pendingToken string) string {
@@ -953,18 +997,19 @@ func (s *Service) WebAuthnLoginFinish(ctx context.Context, pendingToken string, 
 		return nil, ErrInvalidCredentials
 	}
 
+	u, err := s.pendingUser(ctx, m)
+	if err != nil {
+		return nil, err
+	}
+
 	if err := s.webauthn.FinishLogin(ctx, m.UID, "", "", loginCeremony(pendingToken), credential); err != nil {
 		return nil, ErrInvalidCredentials
 	}
 
 	// Verified — consume the pending login (single-use) and issue tokens.
 	s.rdb.Del(ctx, key)
-	u, err := s.users.FindByID(ctx, m.UID)
-	if err != nil || !u.IsActive {
-		return nil, ErrInvalidCredentials
-	}
 	s.clearFailedAttempts(ctx, u.Email, m.IP)
-	return s.completeLogin(ctx, u, m.StartedAt, m.IP, m.UA, m.DeviceInfo, false)
+	return s.completeLogin(ctx, u, m.IP, m.UA, m.DeviceInfo, false)
 }
 
 // WebAuthnPasswordlessBegin returns assertion options for a passwordless
@@ -1005,12 +1050,11 @@ func (s *Service) WebAuthnPasswordlessFinish(ctx context.Context, ceremonyID str
 	if err != nil {
 		return nil, ErrInvalidCredentials
 	}
-	started := time.Now()
 	u, err := s.users.FindByID(ctx, uid)
 	if err != nil || !u.IsActive {
 		return nil, ErrInvalidCredentials
 	}
-	return s.completeLogin(ctx, u, started, ip, ua, deviceInfo, false)
+	return s.completeLogin(ctx, u, ip, ua, deviceInfo, false)
 }
 
 // peekPendingUID reads the userID from a pending-login record without consuming it.
@@ -1029,22 +1073,17 @@ func (s *Service) peekPendingUID(ctx context.Context, pendingToken string) (stri
 }
 
 // completeLogin generates tokens and creates a session row. Called after all
-// authentication factors have been verified. started is when the login began: if
-// the user was signed out everywhere since, for example by a password reset, the
-// password that was checked may be the old one and the login is refused.
-func (s *Service) completeLogin(ctx context.Context, u *user.User, started time.Time, ip, ua string, deviceInfo map[string]string, skipLoginAlert bool) (*TokenPair, error) {
-	current, err := s.users.FindByID(ctx, u.ID)
-	if err != nil {
-		return nil, err
-	}
-	if !current.IsActive || current.SignedOutSince(started) {
-		return nil, ErrInvalidCredentials
-	}
+// authentication factors have been verified. u is the user as read before or
+// together with the first factor: the session is only created while the user is
+// still in that generation. After a password reset the password that was checked
+// may be the old one, and the login is refused.
+func (s *Service) completeLogin(ctx context.Context, u *user.User, ip, ua string, deviceInfo map[string]string, skipLoginAlert bool) (*TokenPair, error) {
 	perms, err := s.users.GetPermissions(ctx, u.ID)
 	if err != nil {
 		slog.Error("failed to load permissions", "user_id", u.ID, "error", err)
 	}
-	pair, err := GenerateTokenPair(s.ks, u.ID, u.Email, u.Locale, u.Roles, perms, AccessTTL)
+	login := newSignIn(u.AuthGeneration)
+	pair, err := generateTokenPair(s.ks, u.ID, u.Email, u.Locale, u.Roles, perms, AccessTTL, login)
 	if err != nil {
 		return nil, err
 	}
@@ -1061,7 +1100,14 @@ func (s *Service) completeLogin(ctx context.Context, u *user.User, started time.
 		slog.Error("failed to evict excess sessions on login", "user_id", u.ID, "error", err)
 	}
 	pair.SessionExpiresAt = time.Now().Add(s.sessionAbsoluteTimeout(ctx))
-	if err := s.sessions.Create(ctx, u.ID, hashToken(pair.RefreshToken), ip, ua, deviceInfo, pair.SessionExpiresAt); err != nil {
+	err = s.sessions.Create(ctx, NewSession{
+		UserID: u.ID, TokenHash: hashToken(pair.RefreshToken), IP: ip, UserAgent: ua, DeviceInfo: deviceInfo, ExpiresAt: pair.SessionExpiresAt,
+		LoginID: login.id, Generation: login.generation, AuthenticatedAt: login.at,
+	})
+	if errors.Is(err, user.ErrSignedOut) {
+		return nil, ErrInvalidCredentials
+	}
+	if err != nil {
 		return nil, err
 	}
 	s.rememberAddress(ctx, u.Email, ip)
@@ -1086,27 +1132,24 @@ func (s *Service) completeLogin(ctx context.Context, u *user.User, started time.
 // both succeeding with the same refresh token.
 func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string, deviceInfo map[string]string) (*TokenPair, error) {
 	var pair *TokenPair
-	var rotatedUserID string
 
 	tokenHash := hashToken(refreshToken)
 	err := s.sessions.RotateSession(ctx, tokenHash,
-		func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (string, string, string, map[string]string, time.Time, error) {
-			u, err := s.users.FindByID(ctx, userID)
-			// A session created while the user was being signed out everywhere
-			// can escape that update; its sign-in time gives it away.
-			if err != nil || !u.IsActive || u.SignedOutSince(authenticatedAt) {
-				return "", "", "", nil, time.Time{}, ErrInvalidToken
+		func(cur StoredSession) (string, string, string, map[string]string, error) {
+			u, err := s.users.FindByID(ctx, cur.UserID)
+			if err != nil || !u.IsActive || u.AuthGeneration != cur.Generation {
+				return "", "", "", nil, ErrInvalidToken
 			}
 
 			idleLimit := s.sessionIdleTimeout(ctx)
 			if hasAdminRole(u.Roles) {
 				idleLimit = s.adminSessionIdleTimeout(ctx)
 			}
-			if idleLimit > 0 && time.Since(lastActiveAt) > idleLimit {
-				return "", "", "", nil, time.Time{}, ErrInvalidToken
+			if idleLimit > 0 && time.Since(cur.LastActiveAt) > idleLimit {
+				return "", "", "", nil, ErrInvalidToken
 			}
-			if !currentExpiresAt.After(time.Now()) {
-				return "", "", "", nil, time.Time{}, ErrInvalidToken
+			if !cur.ExpiresAt.After(time.Now()) {
+				return "", "", "", nil, ErrInvalidToken
 			}
 
 			perms, err := s.users.GetPermissions(ctx, u.ID)
@@ -1114,15 +1157,14 @@ func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string
 				slog.Error("failed to load permissions", "user_id", u.ID, "error", err)
 			}
 
-			p, err := generateTokenPair(s.ks, u.ID, u.Email, u.Locale, u.Roles, perms, AccessTTL, authenticatedAt)
+			p, err := generateTokenPair(s.ks, u.ID, u.Email, u.Locale, u.Roles, perms, AccessTTL,
+				signIn{id: cur.LoginID, generation: cur.Generation, at: cur.AuthenticatedAt})
 			if err != nil {
-				return "", "", "", nil, time.Time{}, err
+				return "", "", "", nil, err
 			}
-			p.SessionExpiresAt = currentExpiresAt
+			p.SessionExpiresAt = cur.ExpiresAt
 			pair = p
-			rotatedUserID = userID
-			// Keep the original absolute expiry fixed for the session chain.
-			return hashToken(p.RefreshToken), ip, ua, deviceInfo, currentExpiresAt, nil
+			return hashToken(p.RefreshToken), ip, ua, deviceInfo, nil
 		},
 	)
 	if err != nil {
@@ -1138,62 +1180,7 @@ func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string
 		}
 		return nil, ErrInvalidToken
 	}
-	s.moveRecentMFA(ctx, rotatedUserID, tokenHash, hashToken(pair.RefreshToken))
 	return pair, nil
-}
-
-// RecentMFAKey is the Redis key that marks a session, identified by the hash of
-// its current refresh token, as recently confirmed with a second factor.
-func RecentMFAKey(userID, refreshTokenHash string) string {
-	return fmt.Sprintf("mfa:recent:%s:%s", userID, refreshTokenHash)
-}
-
-const (
-	// rotationNoteTTL is how long a confirmation that was started with a refresh
-	// token may take while the session rotates away from that token.
-	rotationNoteTTL = 10 * time.Minute
-	// maxRotationsFollowed bounds the notes followed from an old refresh token.
-	maxRotationsFollowed = 32
-)
-
-func rotatedToKey(userID, refreshTokenHash string) string {
-	return fmt.Sprintf("mfa:rotated:%s:%s", userID, refreshTokenHash)
-}
-
-// moveRecentMFA hands the step-up proof over to the rotated refresh token.
-// RENAME keeps the remaining lifetime, so refreshing never extends the proof.
-// It fails when there is no proof to move, which is the usual case; on a Redis
-// error the user is simply asked to confirm again. The note is written first:
-// MarkRecentMFA writes its proof first and then looks for the note, so in every
-// order one of the two moves the proof.
-func (s *Service) moveRecentMFA(ctx context.Context, userID, oldHash, newHash string) {
-	if s.rdb == nil {
-		return
-	}
-	_ = s.rdb.Set(ctx, rotatedToKey(userID, oldHash), newHash, rotationNoteTTL).Err()
-	_ = s.rdb.Rename(ctx, RecentMFAKey(userID, oldHash), RecentMFAKey(userID, newHash)).Err()
-}
-
-// MarkRecentMFA records that the session with the given refresh token was just
-// confirmed with a second factor. If the session was refreshed meanwhile, the
-// proof goes to its current token and not to the replaced one.
-func MarkRecentMFA(ctx context.Context, rdb *redis.Client, userID, refreshTokenHash string, window time.Duration) error {
-	if err := rdb.Set(ctx, RecentMFAKey(userID, refreshTokenHash), "1", window).Err(); err != nil {
-		return err
-	}
-	for range maxRotationsFollowed {
-		next, err := rdb.Get(ctx, rotatedToKey(userID, refreshTokenHash)).Result()
-		if errors.Is(err, redis.Nil) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		// Fails when the refresh moved the proof already.
-		_ = rdb.Rename(ctx, RecentMFAKey(userID, refreshTokenHash), RecentMFAKey(userID, next)).Err()
-		refreshTokenHash = next
-	}
-	return nil
 }
 
 func (s *Service) ClientCredentials(ctx context.Context, clientID, secret, dpopJKT, ip string) (*ServiceTokenResponse, error) {
@@ -1603,6 +1590,10 @@ func (s *Service) evaluateAccess(ctx context.Context, claims *Claims, ip string,
 			}
 			if !u.IsActive {
 				return ErrInactiveUser
+			}
+			// Signed out everywhere since this token's sign-in.
+			if claims.Generation != u.AuthGeneration {
+				return ErrInvalidToken
 			}
 			// Compare roles
 			if !stringSlicesEqual(claims.Roles, u.Roles) {

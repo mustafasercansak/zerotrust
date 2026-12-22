@@ -97,13 +97,13 @@ func TestUserServiceIntegration(t *testing.T) {
 	}
 
 	// Test SetRoles
-	err = svc.SetRoles(ctx, u.ID, []string{"viewer"})
+	_, err = svc.SetRoles(ctx, u.ID, []string{"viewer"})
 	if err != nil {
 		t.Fatalf("SetRoles failed: %v", err)
 	}
 
 	// Test SetActive
-	err = svc.SetActive(ctx, u.ID, false)
+	_, err = svc.SetActive(ctx, u.ID, false)
 	if err != nil {
 		t.Fatalf("SetActive failed: %v", err)
 	}
@@ -180,7 +180,7 @@ func TestUserServiceIntegration(t *testing.T) {
 	if err != ErrNotFound {
 		t.Fatalf("Expected ErrNotFound, got %v", err)
 	}
-	err = svc.SetActive(ctx, "00000000-0000-0000-0000-000000000000", true)
+	_, err = svc.SetActive(ctx, "00000000-0000-0000-0000-000000000000", true)
 	if err != ErrNotFound {
 		t.Fatalf("Expected ErrNotFound from SetActive, got %v", err)
 	}

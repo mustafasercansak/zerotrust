@@ -37,7 +37,7 @@ func TestSettingsIntegration(t *testing.T) {
 	pool.Exec(ctx, "DELETE FROM system_settings")
 	defer pool.Exec(ctx, "DELETE FROM system_settings")
 
-	err = repo.Set(ctx, "test_string", "hello")
+	_, err = repo.Set(ctx, "test_string", "hello")
 	if err != nil {
 		t.Fatalf("Failed to set string: %v", err)
 	}
@@ -47,9 +47,9 @@ func TestSettingsIntegration(t *testing.T) {
 		t.Fatalf("Failed to get string, val: %s, err: %v", val, err)
 	}
 
-	err = repo.Set(ctx, "test_string", "world")
-	if err != nil {
-		t.Fatalf("Failed to set string: %v", err)
+	before, err := repo.Set(ctx, "test_string", "world")
+	if err != nil || before != "hello" {
+		t.Fatalf("Failed to set string: before=%q err=%v", before, err)
 	}
 
 	// Update existing test

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zerotrust/backend/internal/auth"
 	"github.com/zerotrust/backend/internal/session"
@@ -116,7 +117,8 @@ func createAuthIntegrationSchema(t *testing.T, db *pgxpool.Pool) {
 			email_hash VARCHAR(64) UNIQUE NOT NULL,
 			password_hash VARCHAR(255) NOT NULL,
 			locale VARCHAR(10) NOT NULL DEFAULT 'en',
-			is_active BOOLEAN NOT NULL DEFAULT true
+			is_active BOOLEAN NOT NULL DEFAULT true,
+			auth_generation BIGINT NOT NULL DEFAULT 0
 		);
 		CREATE TABLE sessions (
 			id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -130,7 +132,9 @@ func createAuthIntegrationSchema(t *testing.T, db *pgxpool.Pool) {
 			expires_at TIMESTAMPTZ NOT NULL,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
 			last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-			authenticated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+			authenticated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			auth_generation BIGINT NOT NULL DEFAULT 0,
+			login_id UUID NOT NULL DEFAULT gen_random_uuid()
 		);
 		CREATE INDEX idx_sessions_user_id ON sessions(user_id);
 		CREATE INDEX idx_sessions_token_hash ON sessions(refresh_token_hash);
@@ -174,6 +178,14 @@ func newIntegrationAuthService(t *testing.T, u *user.User, sessions auth.Session
 		nil,
 		nil,
 	)
+}
+
+// testLogin is the session of a login that began before any sign-out everywhere.
+func testLogin(userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) auth.NewSession {
+	return auth.NewSession{
+		UserID: userID, TokenHash: tokenHash, IP: ip, UserAgent: userAgent, DeviceInfo: deviceInfo, ExpiresAt: expiresAt,
+		LoginID: uuid.NewString(), AuthenticatedAt: time.Now(),
+	}
 }
 
 func hashRefreshToken(token string) string {
@@ -225,7 +237,7 @@ func TestRefreshTokens_ConcurrentDatabaseRotationKeepsWinnerSession(t *testing.T
 	svc := newIntegrationAuthService(t, u, repo)
 
 	const originalRefresh = "same-refresh-token"
-	if err := repo.Create(context.Background(), u.ID, hashRefreshToken(originalRefresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(context.Background(), testLogin(u.ID, hashRefreshToken(originalRefresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("create original session: %v", err)
 	}
 
@@ -282,7 +294,7 @@ func TestRefreshTokens_RevokedTokenFails(t *testing.T) {
 	svc := newIntegrationAuthService(t, u, repo)
 
 	const refresh = "revoked-refresh-token"
-	if err := repo.Create(context.Background(), u.ID, hashRefreshToken(refresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(context.Background(), testLogin(u.ID, hashRefreshToken(refresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
 	if err := repo.Revoke(context.Background(), hashRefreshToken(refresh)); err != nil {
@@ -306,10 +318,10 @@ func TestRefreshTokens_ReplayOfExplicitlyRevokedTokenDoesNotMassRevoke(t *testin
 	svc := newIntegrationAuthService(t, u, repo)
 
 	const loggedOutRefresh = "logged-out-refresh-token"
-	if err := repo.Create(context.Background(), u.ID, hashRefreshToken(loggedOutRefresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(context.Background(), testLogin(u.ID, hashRefreshToken(loggedOutRefresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
-	if err := repo.Create(context.Background(), u.ID, hashRefreshToken("other-active-session"), "127.0.0.2", "ua2", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(context.Background(), testLogin(u.ID, hashRefreshToken("other-active-session"), "127.0.0.2", "ua2", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("create other active session: %v", err)
 	}
 
@@ -349,13 +361,13 @@ func TestRefreshTokens_ReusedRotatedTokenRevokesAllSessions(t *testing.T) {
 	svc := newIntegrationAuthService(t, u, repo)
 
 	const originalRefresh = "old-refresh-token"
-	if err := repo.Create(context.Background(), u.ID, hashRefreshToken(originalRefresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(context.Background(), testLogin(u.ID, hashRefreshToken(originalRefresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("create original session: %v", err)
 	}
 	if _, err := svc.RefreshTokens(context.Background(), originalRefresh, "127.0.0.1", "ua", nil); err != nil {
 		t.Fatalf("first refresh: %v", err)
 	}
-	if err := repo.Create(context.Background(), u.ID, hashRefreshToken("second-active-session"), "127.0.0.2", "ua2", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(context.Background(), testLogin(u.ID, hashRefreshToken("second-active-session"), "127.0.0.2", "ua2", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("create second active session: %v", err)
 	}
 	if count := countActiveSessions(t, db, u.ID); count != 2 {
@@ -388,7 +400,7 @@ func TestRevokeOtherSessionsKeepsCurrentSessionOnly(t *testing.T) {
 	other1 := hashRefreshToken("other-refresh-token-1")
 	other2 := hashRefreshToken("other-refresh-token-2")
 	for i, hash := range []string{current, other1, other2} {
-		if err := repo.Create(context.Background(), u.ID, hash, fmt.Sprintf("127.0.0.%d", i+1), "ua", nil, time.Now().Add(time.Hour)); err != nil {
+		if err := repo.Create(context.Background(), testLogin(u.ID, hash, fmt.Sprintf("127.0.0.%d", i+1), "ua", nil, time.Now().Add(time.Hour))); err != nil {
 			t.Fatalf("create session %d: %v", i, err)
 		}
 	}
@@ -410,7 +422,7 @@ func mapKeys(m map[string]bool) []string {
 	return keys
 }
 
-// A refresh replaces the session row; the sign-in time must move to the new one.
+// A refresh replaces the session row; the sign-in must move to the new one.
 func TestRefreshTokens_KeepsTheSignInTime(t *testing.T) {
 	db := setupAuthIntegrationDB(t)
 	repo := session.NewRepository(db, session.NewEventHub())
@@ -419,7 +431,7 @@ func TestRefreshTokens_KeepsTheSignInTime(t *testing.T) {
 	ctx := context.Background()
 
 	const refresh = "signin-time-token"
-	if err := repo.Create(ctx, u.ID, hashRefreshToken(refresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(ctx, testLogin(u.ID, hashRefreshToken(refresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("create session: %v", err)
 	}
 	if _, err := db.Exec(ctx, `UPDATE sessions SET authenticated_at = now() - interval '40 minutes'`); err != nil {
@@ -433,6 +445,10 @@ func TestRefreshTokens_KeepsTheSignInTime(t *testing.T) {
 	if err := db.QueryRow(ctx, `SELECT extract(epoch FROM now() - authenticated_at) FROM sessions WHERE refresh_token_hash = $1`,
 		hashRefreshToken(pair.RefreshToken)).Scan(&age); err != nil {
 		t.Fatalf("read new session: %v", err)
+	}
+	var logins int
+	if err := db.QueryRow(ctx, `SELECT count(DISTINCT login_id) FROM sessions WHERE user_id = $1`, u.ID).Scan(&logins); err != nil || logins != 1 {
+		t.Errorf("the refresh changed the login ID: %d IDs err=%v", logins, err)
 	}
 	if age < 2300 {
 		t.Errorf("the new session says the user signed in %.0f s ago, want about 2400", age)

@@ -8,7 +8,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zerotrust/backend/internal/auth"
 	"github.com/zerotrust/backend/internal/testdb"
 	"github.com/zerotrust/backend/pkg/database"
 	"github.com/zerotrust/backend/pkg/geoip"
@@ -51,6 +53,14 @@ func setupSessionIntegrationRepo(t *testing.T) (*Repository, string, *pgxpool.Po
 	return NewRepository(pool, NewEventHub()), userID, pool, ctx
 }
 
+// testLogin is the session of a login that began before any sign-out everywhere.
+func testLogin(userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) auth.NewSession {
+	return auth.NewSession{
+		UserID: userID, TokenHash: tokenHash, IP: ip, UserAgent: userAgent, DeviceInfo: deviceInfo, ExpiresAt: expiresAt,
+		LoginID: uuid.NewString(), AuthenticatedAt: time.Now(),
+	}
+}
+
 func hashTok(raw string) string {
 	h := sha256.Sum256([]byte(raw))
 	return hex.EncodeToString(h[:])
@@ -74,10 +84,10 @@ func TestSessionRepository_CreateAndListForUser(t *testing.T) {
 	expiry := time.Now().Add(time.Hour)
 	h1, h2 := hashTok("tok-1"), hashTok("tok-2")
 
-	if err := repo.Create(ctx, userID, h1, "1.2.3.4:1234", "Mozilla/5.0", nil, expiry); err != nil {
+	if err := repo.Create(ctx, testLogin(userID, h1, "1.2.3.4:1234", "Mozilla/5.0", nil, expiry)); err != nil {
 		t.Fatalf("Create 1: %v", err)
 	}
-	if err := repo.Create(ctx, userID, h2, "5.6.7.8:5678", "curl/8.0", nil, expiry); err != nil {
+	if err := repo.Create(ctx, testLogin(userID, h2, "5.6.7.8:5678", "curl/8.0", nil, expiry)); err != nil {
 		t.Fatalf("Create 2: %v", err)
 	}
 
@@ -115,7 +125,7 @@ func TestSessionRepository_FindUserIDByHash(t *testing.T) {
 	defer pool.Close()
 
 	h := hashTok("find-hash-token")
-	if err := repo.Create(ctx, userID, h, "127.0.0.1", "agent", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(ctx, testLogin(userID, h, "127.0.0.1", "agent", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
@@ -138,7 +148,7 @@ func TestSessionRepository_RevokeByID(t *testing.T) {
 	defer pool.Close()
 
 	h := hashTok("revoke-by-id-token")
-	if err := repo.Create(ctx, userID, h, "127.0.0.1", "agent", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(ctx, testLogin(userID, h, "127.0.0.1", "agent", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
@@ -164,7 +174,7 @@ func TestSessionRepository_RevokeForDevice(t *testing.T) {
 	defer pool.Close()
 
 	ip, ua, dev := "10.0.0.1", "TestAgent/1.0", map[string]string{"os": "linux"}
-	if err := repo.Create(ctx, userID, hashTok("device-token"), ip, ua, dev, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(ctx, testLogin(userID, hashTok("device-token"), ip, ua, dev, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
@@ -184,7 +194,7 @@ func TestSessionRepository_EvictExcessSessions(t *testing.T) {
 
 	expiry := time.Now().Add(time.Hour)
 	for i := 0; i < 3; i++ {
-		if err := repo.Create(ctx, userID, hashTok(fmt.Sprintf("evict-%d", i)), "127.0.0.1", "agent", nil, expiry); err != nil {
+		if err := repo.Create(ctx, testLogin(userID, hashTok(fmt.Sprintf("evict-%d", i)), "127.0.0.1", "agent", nil, expiry)); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
@@ -203,7 +213,7 @@ func TestSessionRepository_DeleteExpiredAndRevokeStale(t *testing.T) {
 	repo, userID, pool, ctx := setupSessionIntegrationRepo(t)
 	defer pool.Close()
 
-	if err := repo.Create(ctx, userID, hashTok("active-tok"), "127.0.0.1", "agent", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(ctx, testLogin(userID, hashTok("active-tok"), "127.0.0.1", "agent", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("Create active: %v", err)
 	}
 	if _, err := pool.Exec(ctx, `
@@ -246,7 +256,7 @@ func TestSessionRepository_GetActiveSessions(t *testing.T) {
 	defer pool.Close()
 
 	for i := 0; i < 2; i++ {
-		if err := repo.Create(ctx, userID, hashTok(fmt.Sprintf("get-active-%d", i)), "127.0.0.1", "agent", nil, time.Now().Add(time.Hour)); err != nil {
+		if err := repo.Create(ctx, testLogin(userID, hashTok(fmt.Sprintf("get-active-%d", i)), "127.0.0.1", "agent", nil, time.Now().Add(time.Hour))); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
@@ -281,7 +291,7 @@ func TestRevokeAllForUser_InvokesOIDCRevoker(t *testing.T) {
 	fake := &fakeOIDCRevoker{}
 	repo.SetOIDCRefreshRevoker(fake)
 
-	if err := repo.Create(ctx, userID, hashTok("oidc-hook-tok"), "127.0.0.1", "agent", nil, time.Now().Add(time.Hour)); err != nil {
+	if err := repo.Create(ctx, testLogin(userID, hashTok("oidc-hook-tok"), "127.0.0.1", "agent", nil, time.Now().Add(time.Hour))); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 	if err := repo.RevokeAllForUser(ctx, userID); err != nil {
@@ -292,7 +302,7 @@ func TestRevokeAllForUser_InvokesOIDCRevoker(t *testing.T) {
 	}
 	var revoked, signedOut bool
 	if err := pool.QueryRow(ctx, `
-		SELECT s.is_revoked, u.sessions_revoked_at >= s.authenticated_at
+		SELECT s.is_revoked, u.auth_generation > s.auth_generation
 		FROM sessions s JOIN users u ON u.id = s.user_id
 		WHERE s.refresh_token_hash = $1
 	`, hashTok("oidc-hook-tok")).Scan(&revoked, &signedOut); err != nil {

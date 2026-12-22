@@ -19,13 +19,13 @@ type testAnomalySessionStore struct {
 	sessions []map[string]any
 }
 
-func (s *testAnomalySessionStore) Create(ctx context.Context, userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) error {
+func (s *testAnomalySessionStore) Create(ctx context.Context, _ NewSession) error {
 	return nil
 }
 func (s *testAnomalySessionStore) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
 	return nil
 }
-func (s *testAnomalySessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (s *testAnomalySessionStore) RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	return nil
 }
 func (s *testAnomalySessionStore) Revoke(ctx context.Context, hash string) error {
@@ -299,10 +299,10 @@ func (c *testAnomalyMFAChecker) Validate(_ context.Context, _, _ string) bool { 
 func (c *testAnomalyMFAChecker) ValidateStepUp(_ context.Context, _, _ string) bool {
 	return true
 }
-func (c *testAnomalyMFAChecker) Setup(_ context.Context, _, _, _ string) (string, string, []string, error) {
+func (c *testAnomalyMFAChecker) Setup(_ context.Context, _ string, _ int64, _, _ string) (string, string, []string, error) {
 	return "url", "secret", []string{"code1"}, nil
 }
-func (c *testAnomalyMFAChecker) VerifyAndEnable(_ context.Context, _, _, candidate string) error {
+func (c *testAnomalyMFAChecker) VerifyAndEnable(_ context.Context, _ string, _ int64, _, candidate string) error {
 	c.verified = append(c.verified, candidate)
 	return nil
 }

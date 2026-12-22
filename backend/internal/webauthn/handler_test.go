@@ -16,6 +16,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
 	"github.com/zerotrust/backend/internal/auth"
+	"github.com/zerotrust/backend/internal/user"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
 )
 
@@ -39,7 +40,7 @@ type fakeService struct {
 func (f *fakeService) BeginRegistration(_ context.Context, _, _, _ string) (json.RawMessage, error) {
 	return f.beginOpts, f.beginErr
 }
-func (f *fakeService) FinishRegistration(_ context.Context, _, _, _, credName string, body []byte) error {
+func (f *fakeService) FinishRegistration(_ context.Context, _ string, _ int64, _, _, credName string, body []byte) error {
 	f.finishName = credName
 	f.finishBody = body
 	return f.finishErr
@@ -69,7 +70,7 @@ func (f *fakeService) FinishLogin(_ context.Context, _, _, _, ceremony string, b
 
 func authedReq(method, body string) *http.Request {
 	r := httptest.NewRequest(method, "/", bytes.NewBufferString(body))
-	ctx := context.WithValue(r.Context(), authmw.ClaimsKey, &auth.Claims{UserID: "u1", Email: "u@example.com"})
+	ctx := context.WithValue(r.Context(), authmw.ClaimsKey, &auth.Claims{UserID: "u1", LoginID: "login1", Email: "u@example.com"})
 	return r.WithContext(ctx)
 }
 
@@ -383,32 +384,29 @@ func TestStepUp_ConfirmsTheSessionWithAPasskey(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	defer rdb.Close()
 
-	finish := func(svc *fakeService, body string, cookie bool) (int, string) {
+	finish := func(svc *fakeService, body string) (int, string) {
 		h := NewHandler(svc)
 		h.ConfigureStepUp(rdb, time.Minute)
 		req := authedReq(http.MethodPost, body)
-		if cookie {
-			req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "rt"})
-		}
 		rr := httptest.NewRecorder()
 		h.StepUpFinish(rr, req)
 		return rr.Code, rr.Body.String()
 	}
-	confirmed := func() bool { return authmw.HasRecentMFACookie(context.Background(), rdb, "u1", "rt") }
+	confirmed := func() bool {
+		return authmw.HasRecentMFA(context.Background(), rdb, authmw.ClaimsFrom(authedReq(http.MethodPost, "").Context()))
+	}
 	const body = `{"credential":{"id":"abc"},"reason":"user.update"}`
 
 	for name, tc := range map[string]struct {
-		err    error
-		body   string
-		cookie bool
-		want   string
+		err  error
+		body string
+		want string
 	}{
-		"rejected assertion":  {errors.New("bad signature"), body, true, "invalid_credential"},
-		"expired ceremony":    {ErrSessionNotFound, body, true, "ceremony_expired"},
-		"no credential":       {nil, `{}`, true, "invalid_request"},
-		"no session to mark":  {nil, body, false, "invalid_request"},
+		"rejected assertion": {errors.New("bad signature"), body, "invalid_credential"},
+		"expired ceremony":   {ErrSessionNotFound, body, "ceremony_expired"},
+		"no credential":      {nil, `{}`, "invalid_request"},
 	} {
-		if code, got := finish(&fakeService{finishErr: tc.err}, tc.body, tc.cookie); code != http.StatusBadRequest || !strings.Contains(got, tc.want) {
+		if code, got := finish(&fakeService{finishErr: tc.err}, tc.body); code != http.StatusBadRequest || !strings.Contains(got, tc.want) {
 			t.Errorf("%s: status=%d body=%s want 400 %s", name, code, got, tc.want)
 		}
 		if confirmed() {
@@ -417,7 +415,7 @@ func TestStepUp_ConfirmsTheSessionWithAPasskey(t *testing.T) {
 	}
 
 	svc := &fakeService{}
-	if code, got := finish(svc, body, true); code != http.StatusOK {
+	if code, got := finish(svc, body); code != http.StatusOK {
 		t.Fatalf("valid assertion: status=%d body=%s", code, got)
 	}
 	if string(svc.loginBody) != `{"id":"abc"}` {
@@ -463,19 +461,28 @@ func TestStepUp_RequiresAuthAndStore(t *testing.T) {
 }
 
 // The tokens may be renewed between the two calls; another sign-in of the same
-// user is another ceremony.
+// user is another ceremony, even in the same second.
 func TestStepUpCeremony_BelongsToTheSession(t *testing.T) {
-	ceremony := func(signedIn int64, jti string) string {
+	ceremony := func(login, jti string) string {
 		svc := &fakeService{}
 		req := httptest.NewRequest(http.MethodPost, "/", nil)
-		claims := &auth.Claims{UserID: "u1", AuthTime: signedIn, RegisteredClaims: jwt.RegisteredClaims{ID: jti}}
+		claims := &auth.Claims{UserID: "u1", LoginID: login, SignedInAt: 1000, RegisteredClaims: jwt.RegisteredClaims{ID: jti}}
 		NewHandler(svc).StepUpBegin(httptest.NewRecorder(), req.WithContext(context.WithValue(req.Context(), authmw.ClaimsKey, claims)))
 		return svc.ceremony
 	}
-	if a, b := ceremony(1000, "a"), ceremony(1000, "b"); a != b || !strings.HasPrefix(a, "step-up:") {
+	if a, b := ceremony("one", "a"), ceremony("one", "b"); a != b || !strings.HasPrefix(a, "step-up:") {
 		t.Errorf("same session: %q and %q", a, b)
 	}
-	if a, b := ceremony(1000, "a"), ceremony(2000, "a"); a == b {
+	if a, b := ceremony("one", "a"), ceremony("two", "a"); a == b {
 		t.Errorf("two sessions share the ceremony %q", a)
+	}
+}
+
+// The session was signed out everywhere while the passkey was being created.
+func TestRegisterFinish_SignedOutMeanwhile(t *testing.T) {
+	rr := httptest.NewRecorder()
+	NewHandler(&fakeService{finishErr: user.ErrSignedOut}).RegisterFinish(rr, authedReq(http.MethodPost, `{"name":"k","credential":{"id":"abc"}}`))
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("status=%d want 401: %s", rr.Code, rr.Body.String())
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -228,8 +229,55 @@ func TestCache_AQueryFromBeforeTheWriteDoesNotBringTheOldValueBack(t *testing.T)
 		store.value = "new"
 		cache.Written("ip_allowlist", "new")
 	}
-	_ = cache.GetString(ctx, "ip_allowlist", "")
+	if got := cache.GetString(ctx, "ip_allowlist", ""); got != "new" {
+		t.Errorf("the overtaken query itself returned %q, want new", got)
+	}
 	if got := cache.GetString(ctx, "ip_allowlist", ""); got != "new" {
 		t.Errorf("value=%q want new", got)
+	}
+}
+
+// reorderingStore answers in a different order than it stores, like two database
+// connections can.
+type reorderingStore struct {
+	mockSettingsStore
+	mu     sync.Mutex
+	stored string
+	writes int
+}
+
+func (s *reorderingStore) Set(_ context.Context, _, value string) (string, error) {
+	s.mu.Lock()
+	before := s.stored
+	s.stored = value
+	s.writes++
+	delay := time.Duration(20-s.writes%2*20) * time.Millisecond
+	s.mu.Unlock()
+	time.Sleep(delay)
+	return before, nil
+}
+
+func TestUpdate_ConcurrentWritesLeaveTheStoredValueInTheCache(t *testing.T) {
+	store := &reorderingStore{}
+	broken := &fakeCacheStore{err: errors.New("connection lost")}
+	cache := NewCache(broken)
+	h := NewHandler(store, cache)
+	for round := 0; round < 10; round++ {
+		var wg sync.WaitGroup
+		for _, value := range []string{"10.0.0.0/8", "192.0.2.0/24", "198.51.100.0/24"} {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rr := httptest.NewRecorder()
+				h.Update(rr, httptest.NewRequest(http.MethodPatch, "/api/v1/admin/settings", strings.NewReader(`{"ip_allowlist":"`+value+`"}`)))
+				if rr.Code != http.StatusNoContent {
+					t.Errorf("status=%d", rr.Code)
+				}
+			}()
+		}
+		wg.Wait()
+		if got := cache.GetString(context.Background(), "ip_allowlist", ""); got != store.stored {
+			t.Fatalf("round %d: cache=%q store=%q", round, got, store.stored)
+		}
 	}
 }

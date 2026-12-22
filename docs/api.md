@@ -302,7 +302,7 @@ Consume a reset token and set a new password.
 
 Start the authorization code flow. Query parameters: `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`, `prompt`, `max_age`.
 
-`max_age` counts from the time the user signed in, which the ID token carries as `auth_time`; refreshing the session does not change it. When `prompt=login` or `max_age` asks for a new sign-in, the login page returns to this endpoint with an added `reauth` parameter, so the user is asked once. The parameter names a record on the server; only a sign-in made after the user was sent to the login page satisfies it.
+`max_age` counts from the time the user signed in, which the ID token carries as `auth_time`; refreshing the session does not change it. When `prompt=login` or `max_age` asks for a new sign-in, the login page returns to this endpoint with an added `reauth` parameter, so the user is asked once. The parameter names a record on the server; only another sign-in, made after the user was sent to the login page, satisfies it.
 
 A client without a secret must send `code_challenge`; otherwise the user is sent back with `error=invalid_request`. A registered `redirect_uri` that breaks the [redirect URI rules](#admin--oidc-clients) answers `400 invalid_redirect_uri`.
 
@@ -521,7 +521,7 @@ Disable TOTP. Requires a valid current TOTP code and step-up MFA for users who a
 
 ### `POST /api/v1/mfa/step-up`
 
-Re-verify MFA to unlock step-up protected routes (admin mutations, OIDC client management, etc.). Valid for 10 minutes.
+Re-verify MFA to unlock step-up protected routes (admin mutations, OIDC client management, etc.). Valid for 10 minutes and only for the session that sent it, also after a token refresh.
 
 **Request:** `{ "code": "123456" }`
 

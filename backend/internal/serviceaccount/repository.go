@@ -99,12 +99,13 @@ func (r *Repository) FindByClientID(ctx context.Context, clientID string) (*Serv
 	return sa, nil
 }
 
-// Get returns the account with the given row id, without its secret hashes.
-func (r *Repository) Get(ctx context.Context, id string) (*ServiceAccount, error) {
+// lockAccount returns the account as it is before a change, without its secret
+// hashes. The lock lasts until tx ends, so this is what the change replaces.
+func lockAccount(ctx context.Context, tx pgx.Tx, id string) (*ServiceAccount, error) {
 	sa := &ServiceAccount{}
-	err := r.db.QueryRow(ctx, `
+	err := tx.QueryRow(ctx, `
 		SELECT id, name, client_id, is_active, created_at, expires_at, dpop_required
-		FROM service_accounts WHERE id = $1
+		FROM service_accounts WHERE id = $1 FOR UPDATE
 	`, id).Scan(&sa.ID, &sa.Name, &sa.ClientID, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.DPoPRequired)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -112,7 +113,7 @@ func (r *Repository) Get(ctx context.Context, id string) (*ServiceAccount, error
 		}
 		return nil, err
 	}
-	sa.Scopes, err = getScopes(ctx, r.db, sa.ID)
+	sa.Scopes, err = getScopes(ctx, tx, sa.ID)
 	return sa, err
 }
 
@@ -221,25 +222,36 @@ func (r *Repository) List(ctx context.Context, p ListParams) (ListResult, error)
 	return ListResult{Accounts: list, Total: total}, rows.Err()
 }
 
-func (r *Repository) Revoke(ctx context.Context, id string) error {
-	tag, err := r.db.Exec(ctx, `DELETE FROM service_accounts WHERE id = $1`, id)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
-}
-
-// Update changes the account. A nil dpopRequired keeps the stored value.
-func (r *Repository) Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error) {
+// Revoke deletes the account and returns what it was.
+func (r *Repository) Revoke(ctx context.Context, id string) (*ServiceAccount, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
+	deleted, err := lockAccount(ctx, tx, id)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM service_accounts WHERE id = $1`, id); err != nil {
+		return nil, err
+	}
+	return deleted, tx.Commit(ctx)
+}
 
+// Update changes the account and returns it as it was and as it is now. A nil
+// dpopRequired keeps the stored value.
+func (r *Repository) Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (before, after *ServiceAccount, err error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	before, err = lockAccount(ctx, tx, id)
+	if err != nil {
+		return nil, nil, err
+	}
 	sa := &ServiceAccount{}
 	err = tx.QueryRow(ctx, `
 		UPDATE service_accounts
@@ -250,42 +262,44 @@ func (r *Repository) Update(ctx context.Context, id, name string, scopes []strin
 		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt, &sa.DPoPRequired,
 	)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrNotFound
-		}
 		if strings.Contains(err.Error(), "unique") {
-			return nil, ErrNameTaken
+			return nil, nil, ErrNameTaken
 		}
-		return nil, err
+		return nil, nil, err
 	}
 
 	if _, err := tx.Exec(ctx, `DELETE FROM service_account_scopes WHERE service_account_id = $1`, id); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	for _, scope := range scopes {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO service_account_scopes (service_account_id, scope) VALUES ($1, $2)
 		`, id, scope); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
 	if err := tx.Commit(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sa.Scopes = scopes
-	return sa, nil
+	return before, sa, nil
 }
 
-func (r *Repository) SetActive(ctx context.Context, id string, active bool) error {
-	tag, err := r.db.Exec(ctx, `UPDATE service_accounts SET is_active = $2 WHERE id = $1`, id, active)
-	if err != nil {
-		return err
+// SetActive changes the status of the account and returns what it was.
+func (r *Repository) SetActive(ctx context.Context, id string, active bool) (before bool, err error) {
+	err = r.db.QueryRow(ctx, `
+		WITH old AS (
+			SELECT id, is_active FROM service_accounts WHERE id = $1 FOR UPDATE
+		)
+		UPDATE service_accounts sa SET is_active = $2
+		FROM old WHERE sa.id = old.id
+		RETURNING old.is_active
+	`, id, active).Scan(&before)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrNotFound
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-	return err
+	return before, err
 }
 
 func (r *Repository) CheckSecret(hash, secret string) bool {

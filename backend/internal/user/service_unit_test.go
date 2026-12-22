@@ -101,16 +101,16 @@ func (f *fakeStore) List(_ context.Context, p ListParams) (ListResult, error) {
 	return f.listResult, nil
 }
 
-func (f *fakeStore) SetRoles(_ context.Context, userID string, roles []string) error {
+func (f *fakeStore) SetRoles(_ context.Context, userID string, roles []string) ([]string, error) {
 	f.setRolesUserID = userID
 	f.setRolesRoles = append([]string(nil), roles...)
-	return f.setRolesErr
+	return nil, f.setRolesErr
 }
 
-func (f *fakeStore) SetActive(_ context.Context, userID string, active bool) error {
+func (f *fakeStore) SetActive(_ context.Context, userID string, active bool) (bool, error) {
 	f.setActiveUserID = userID
 	f.setActiveValue = active
-	return f.setActiveErr
+	return false, f.setActiveErr
 }
 
 func (f *fakeStore) BulkSetActive(_ context.Context, userIDs []string, active bool) (map[string]bool, error) {
@@ -291,14 +291,14 @@ func TestSettersPassthrough(t *testing.T) {
 	store := &fakeStore{}
 	svc := NewService(store)
 
-	if err := svc.SetRoles(context.TODO(), "u1", []string{"admin", "viewer"}); err != nil {
+	if _, err := svc.SetRoles(context.TODO(), "u1", []string{"admin", "viewer"}); err != nil {
 		t.Fatalf("SetRoles error: %v", err)
 	}
 	if store.setRolesUserID != "u1" || len(store.setRolesRoles) != 2 {
 		t.Fatalf("unexpected set roles call: user=%q roles=%v", store.setRolesUserID, store.setRolesRoles)
 	}
 
-	if err := svc.SetActive(context.TODO(), "u1", false); err != nil {
+	if _, err := svc.SetActive(context.TODO(), "u1", false); err != nil {
 		t.Fatalf("SetActive error: %v", err)
 	}
 	if store.setActiveUserID != "u1" || store.setActiveValue != false {
@@ -452,10 +452,10 @@ func TestServicePassthroughErrors(t *testing.T) {
 		if _, err := svc.FindByEmail(context.TODO(), "u1@example.com"); err == nil || err.Error() != "find by email failed" {
 			t.Fatalf("expected find by email failed error, got %v", err)
 		}
-		if err := svc.SetRoles(context.TODO(), "u1", []string{"admin"}); err == nil || err.Error() != "set roles failed" {
+		if _, err := svc.SetRoles(context.TODO(), "u1", []string{"admin"}); err == nil || err.Error() != "set roles failed" {
 			t.Fatalf("expected set roles failed error, got %v", err)
 		}
-		if err := svc.SetActive(context.TODO(), "u1", false); err == nil || err.Error() != "set active failed" {
+		if _, err := svc.SetActive(context.TODO(), "u1", false); err == nil || err.Error() != "set active failed" {
 			t.Fatalf("expected set active failed error, got %v", err)
 		}
 		if err := svc.UpdatePassword(context.TODO(), "u1", "old", "hash"); err == nil || err.Error() != "update password failed" {

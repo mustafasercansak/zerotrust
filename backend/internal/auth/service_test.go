@@ -62,17 +62,20 @@ func TestHashTokenLength(t *testing.T) {
 
 type logoutSessionStore struct {
 	revokedHash string
+	created     NewSession
+	createErr   error
 }
 
-func (s *logoutSessionStore) Create(ctx context.Context, userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) error {
-	return nil
+func (s *logoutSessionStore) Create(_ context.Context, created NewSession) error {
+	s.created = created
+	return s.createErr
 }
 
 func (s *logoutSessionStore) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
 	return nil
 }
 
-func (s *logoutSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (s *logoutSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	return nil
 }
 
@@ -181,10 +184,10 @@ func (m *testMFAChecker) Validate(ctx context.Context, userID, code string) bool
 func (m *testMFAChecker) ValidateStepUp(ctx context.Context, userID, code string) bool {
 	return m.valid
 }
-func (m *testMFAChecker) Setup(ctx context.Context, userID, email, currentCode string) (string, string, []string, error) {
+func (m *testMFAChecker) Setup(ctx context.Context, userID string, _ int64, email, currentCode string) (string, string, []string, error) {
 	return "", "", nil, nil
 }
-func (m *testMFAChecker) VerifyAndEnable(context.Context, string, string, string) error {
+func (m *testMFAChecker) VerifyAndEnable(context.Context, string, int64, string, string) error {
 	return nil
 }
 

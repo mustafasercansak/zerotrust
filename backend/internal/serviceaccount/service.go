@@ -15,12 +15,11 @@ var ErrForbiddenScope = errors.New("forbidden_scope")
 
 type serviceAccountRepository interface {
 	Create(ctx context.Context, name, createdBy string, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error)
-	Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error)
-	Get(ctx context.Context, id string) (*ServiceAccount, error)
+	Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (before, after *ServiceAccount, err error)
 	FindByClientID(ctx context.Context, clientID string) (*ServiceAccount, error)
 	List(ctx context.Context, p ListParams) (ListResult, error)
-	Revoke(ctx context.Context, id string) error
-	SetActive(ctx context.Context, id string, active bool) error
+	Revoke(ctx context.Context, id string) (deleted *ServiceAccount, err error)
+	SetActive(ctx context.Context, id string, active bool) (before bool, err error)
 	CheckSecret(hash, secret string) bool
 	// RotateSecret asks authorize with the account's scopes, which cannot change
 	// until the new secret is stored. An error from it stops the rotation.
@@ -48,9 +47,9 @@ func (s *Service) Create(ctx context.Context, name, createdBy string, caller *au
 	return s.repo.Create(ctx, name, createdBy, scopes, expiresAt, dpopRequired)
 }
 
-func (s *Service) Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error) {
+func (s *Service) Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (before, after *ServiceAccount, err error) {
 	if err := s.validateScopes(ctx, caller, scopes); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	return s.repo.Update(ctx, id, name, scopes, expiresAt, active, dpopRequired)
 }
@@ -78,10 +77,6 @@ func callerHolds(caller *auth.Claims, scope string) bool {
 	return ok && caller != nil && caller.HasPermission(resource, action)
 }
 
-func (s *Service) Get(ctx context.Context, id string) (*ServiceAccount, error) {
-	return s.repo.Get(ctx, id)
-}
-
 func (s *Service) FindByClientID(ctx context.Context, clientID string) (*ServiceAccount, error) {
 	return s.repo.FindByClientID(ctx, clientID)
 }
@@ -90,11 +85,11 @@ func (s *Service) List(ctx context.Context, p ListParams) (ListResult, error) {
 	return s.repo.List(ctx, p)
 }
 
-func (s *Service) Revoke(ctx context.Context, id string) error {
+func (s *Service) Revoke(ctx context.Context, id string) (deleted *ServiceAccount, err error) {
 	return s.repo.Revoke(ctx, id)
 }
 
-func (s *Service) SetActive(ctx context.Context, id string, active bool) error {
+func (s *Service) SetActive(ctx context.Context, id string, active bool) (before bool, err error) {
 	return s.repo.SetActive(ctx, id, active)
 }
 

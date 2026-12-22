@@ -142,7 +142,7 @@ func (r *Repository) ConsumeAndReset(ctx context.Context, rawToken, newPassword 
 	}
 
 	if _, err = tx.Exec(ctx, `
-		UPDATE users SET password_hash = $1, sessions_revoked_at = clock_timestamp(), updated_at = NOW()
+		UPDATE users SET password_hash = $1, auth_generation = auth_generation + 1, updated_at = NOW()
 		WHERE id = $2::uuid
 	`, string(newHash), row.UserID); err != nil {
 		return "", err

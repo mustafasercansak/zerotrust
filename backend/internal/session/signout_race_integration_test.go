@@ -1,0 +1,374 @@
+package session_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/pquerna/otp/totp"
+	"github.com/redis/go-redis/v9"
+	"github.com/zerotrust/backend/internal/auth"
+	"github.com/zerotrust/backend/internal/mfa"
+	"github.com/zerotrust/backend/internal/passwdreset"
+	"github.com/zerotrust/backend/internal/session"
+	"github.com/zerotrust/backend/internal/testdb"
+	"github.com/zerotrust/backend/internal/user"
+	"github.com/zerotrust/backend/pkg/database"
+	"github.com/zerotrust/backend/pkg/mailer"
+	"golang.org/x/crypto/bcrypt"
+)
+
+// These tests run a password reset at every point of a login where it matters,
+// with the real stores.
+
+const (
+	oldPassword = "Old-Password-1"
+	newPassword = "New-Password-2"
+)
+
+// hookedUsers runs a function at two points of a login: after the old password
+// was accepted and right before the session is created.
+type hookedUsers struct {
+	*user.Service
+	afterPassword, beforeSession func()
+}
+
+func (h *hookedUsers) CheckPassword(hash, password string) bool {
+	ok := h.Service.CheckPassword(hash, password)
+	runOnce(&h.afterPassword)
+	return ok
+}
+
+func (h *hookedUsers) GetPermissions(ctx context.Context, userID string) ([]string, error) {
+	runOnce(&h.beforeSession)
+	return h.Service.GetPermissions(ctx, userID)
+}
+
+// hookedMFA runs a function after the pending login was checked and before the
+// second factor is changed.
+type hookedMFA struct {
+	*mfa.Service
+	beforeSetup, beforeEnable func()
+}
+
+func (h *hookedMFA) Setup(ctx context.Context, userID string, generation int64, email, code string) (string, string, []string, error) {
+	runOnce(&h.beforeSetup)
+	return h.Service.Setup(ctx, userID, generation, email, code)
+}
+
+func (h *hookedMFA) VerifyAndEnable(ctx context.Context, userID string, generation int64, code, candidate string) error {
+	runOnce(&h.beforeEnable)
+	return h.Service.VerifyAndEnable(ctx, userID, generation, code, candidate)
+}
+
+func runOnce(f *func()) {
+	if run := *f; run != nil {
+		*f = nil
+		run()
+	}
+}
+
+type codeMailer struct {
+	mailer.LogMailer
+	code string
+}
+
+func (m *codeMailer) SendMFAEnrollmentCode(_ context.Context, _, code string) error {
+	m.code = code
+	return nil
+}
+
+type raceSettings struct{ mfaRequired bool }
+
+func (raceSettings) GetInt(_ context.Context, _ string, def int) int          { return def }
+func (raceSettings) GetString(_ context.Context, _ string, def string) string { return def }
+func (s raceSettings) GetBool(_ context.Context, key string, def bool) bool {
+	return def || (key == "global_mfa_required" && s.mfaRequired)
+}
+
+type raceEnv struct {
+	t        *testing.T
+	ctx      context.Context
+	db       *pgxpool.Pool
+	ks       *auth.KeyStore
+	svc      *auth.Service
+	users    *hookedUsers
+	mfa      *hookedMFA
+	mail     *codeMailer
+	resets   *passwdreset.Repository
+	sessions *session.Repository
+	user     *user.User
+}
+
+func newRaceEnv(t *testing.T, mfaRequired bool) *raceEnv {
+	t.Helper()
+	dsn := testdb.URL(t)
+	addr := os.Getenv("TEST_REDIS_ADDR")
+	if addr == "" {
+		t.Skip("TEST_REDIS_ADDR not set")
+	}
+	ctx := context.Background()
+	if err := database.RunMigrations(dsn, "../../migrations"); err != nil {
+		t.Fatalf("migrations: %v", err)
+	}
+	db, err := pgxpool.New(ctx, dsn)
+	if err != nil {
+		t.Fatalf("database: %v", err)
+	}
+	t.Cleanup(db.Close)
+	rdb := redis.NewClient(&redis.Options{Addr: addr, Password: os.Getenv("TEST_REDIS_PASSWORD")})
+	t.Cleanup(func() { rdb.Close() })
+	if err := rdb.Ping(ctx).Err(); err != nil {
+		t.Fatalf("redis: %v", err)
+	}
+	ks, err := auth.LoadOrGenerateKeyStore("", "", auth.AlgEdDSA)
+	if err != nil {
+		t.Fatalf("keystore: %v", err)
+	}
+
+	e := &raceEnv{
+		t: t, ctx: ctx, db: db, ks: ks, mail: &codeMailer{},
+		users:    &hookedUsers{Service: user.NewService(user.NewRepository(db))},
+		mfa:      &hookedMFA{Service: mfa.NewService(mfa.NewRepository(db), []byte("0123456789abcdef0123456789abcdef"), rdb)},
+		resets:   passwdreset.NewRepository(db),
+		sessions: session.NewRepository(db, session.NewEventHub()),
+	}
+	e.svc = auth.NewService(e.users, e.sessions, &integrationServiceAccountStore{}, rdb, ks, e.mfa, raceSettings{mfaRequired})
+	e.svc.ConfigureSecurityAnomalies(nil, e.mail)
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(oldPassword), user.PasswordHashCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.user, err = user.NewRepository(db).Create(ctx, "race-"+uuid.NewString()+"@example.com", string(hash), "en")
+	if err != nil {
+		t.Fatalf("create user: %v", err)
+	}
+	return e
+}
+
+func (e *raceEnv) reset() error {
+	token, err := e.resets.Create(e.ctx, e.user.ID)
+	if err == nil {
+		_, err = e.resets.ConsumeAndReset(e.ctx, token, newPassword)
+	}
+	return err
+}
+
+func (e *raceEnv) mustReset() {
+	if err := e.reset(); err != nil {
+		e.t.Errorf("reset: %v", err)
+	}
+}
+
+func (e *raceEnv) login(password string) (*auth.LoginResult, error) {
+	return e.svc.Login(e.ctx, e.user.Email, password, "192.0.2.1:1", "ua", nil)
+}
+
+func (e *raceEnv) access(pair *auth.TokenPair) error {
+	claims, err := auth.ValidateAccessToken(e.ks, pair.AccessToken)
+	if err != nil {
+		return err
+	}
+	return e.svc.EvaluateAccess(e.ctx, claims, "192.0.2.1:1", "ua", nil)
+}
+
+func TestPasswordReset_DuringALogin(t *testing.T) {
+	for name, hook := range map[string]func(*raceEnv){
+		"after the password was checked": func(e *raceEnv) { e.users.afterPassword = e.mustReset },
+		"before the session is created":  func(e *raceEnv) { e.users.beforeSession = e.mustReset },
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newRaceEnv(t, false)
+			hook(e)
+			if res, err := e.login(oldPassword); !errors.Is(err, auth.ErrInvalidCredentials) {
+				t.Errorf("login with the old password: res=%+v err=%v want ErrInvalidCredentials", res, err)
+			}
+			if n := countActiveSessions(t, e.db, e.user.ID); n != 0 {
+				t.Errorf("%d sessions survived the reset", n)
+			}
+			res, err := e.login(newPassword)
+			if err != nil {
+				t.Fatalf("login with the new password: %v", err)
+			}
+			if err := e.access(res.Pair); err != nil {
+				t.Errorf("access after the new login: %v", err)
+			}
+		})
+	}
+}
+
+// Logins with the old password and the reset run at the same time, without any
+// agreed order. Whatever a login handed out must be worthless afterwards.
+func TestPasswordReset_ConcurrentLogins(t *testing.T) {
+	const rounds, logins = 6, 4
+	for round := 0; round < rounds; round++ {
+		t.Run(fmt.Sprint(round), func(t *testing.T) {
+			t.Parallel()
+			e := newRaceEnv(t, false)
+			pairs := make(chan *auth.TokenPair, logins)
+			var wg sync.WaitGroup
+			for i := 0; i < logins; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					time.Sleep(time.Duration(i*70+round*15) * time.Millisecond)
+					res, err := e.login(oldPassword)
+					if err == nil {
+						pairs <- res.Pair
+					} else if !errors.Is(err, auth.ErrInvalidCredentials) {
+						t.Errorf("login: %v", err)
+					}
+				}()
+			}
+			e.mustReset()
+			wg.Wait()
+			close(pairs)
+			for pair := range pairs {
+				if err := e.access(pair); !errors.Is(err, auth.ErrInvalidToken) {
+					t.Errorf("access token of the old password: err=%v want ErrInvalidToken", err)
+				}
+				if _, err := e.svc.RefreshTokens(e.ctx, pair.RefreshToken, "192.0.2.1:1", "ua", nil); !errors.Is(err, auth.ErrInvalidToken) {
+					t.Errorf("refresh token of the old password: err=%v want ErrInvalidToken", err)
+				}
+			}
+			if n := countActiveSessions(t, e.db, e.user.ID); n != 0 {
+				t.Errorf("%d sessions survived the reset", n)
+			}
+		})
+	}
+}
+
+// The reset must win over a login that is setting up the second factor: the
+// account's next login may not meet a factor chosen with the old password.
+func TestPasswordReset_DuringTheEnrolment(t *testing.T) {
+	for _, point := range []string{"before the emailed code", "during the setup", "before the first code", "during the activation"} {
+		t.Run(point, func(t *testing.T) {
+			e := newRaceEnv(t, true)
+			res, err := e.login(oldPassword)
+			if err != nil || !res.MFAEnrollmentRequired {
+				t.Fatalf("login: res=%+v err=%v", res, err)
+			}
+			switch point {
+			case "before the emailed code":
+				e.mustReset()
+			case "during the setup":
+				e.mfa.beforeSetup = e.mustReset
+			}
+			setup, err := e.svc.MFAEnroll(e.ctx, res.MFAPendingToken, e.mail.code)
+			if point == "before the emailed code" || point == "during the setup" {
+				if !errors.Is(err, auth.ErrInvalidCredentials) {
+					t.Errorf("setup: err=%v want ErrInvalidCredentials", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatalf("setup: %v", err)
+				}
+				if point == "before the first code" {
+					e.mustReset()
+				} else {
+					e.mfa.beforeEnable = e.mustReset
+				}
+				code, err := totp.GenerateCode(setup.Secret, time.Now())
+				if err != nil {
+					t.Fatal(err)
+				}
+				if pair, err := e.svc.MFAChallenge(e.ctx, res.MFAPendingToken, code); !errors.Is(err, auth.ErrInvalidCredentials) {
+					t.Errorf("activation: pair=%v err=%v want ErrInvalidCredentials", pair, err)
+				}
+			}
+
+			if enabled, err := e.mfa.IsEnabled(e.ctx, e.user.ID); err != nil || enabled {
+				t.Errorf("the factor of the old login is active: enabled=%v err=%v", enabled, err)
+			}
+			if n := countActiveSessions(t, e.db, e.user.ID); n != 0 {
+				t.Errorf("%d sessions survived the reset", n)
+			}
+			if res, err := e.login(newPassword); err != nil || !res.MFAEnrollmentRequired {
+				t.Errorf("the owner should be asked to set up a factor: res=%+v err=%v", res, err)
+			}
+		})
+	}
+}
+
+// waitForLock returns once another connection of the test database waits for a
+// row lock.
+func waitForLock(t *testing.T, db *pgxpool.Pool) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		var waiting int
+		if err := db.QueryRow(context.Background(), `
+			SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+		`).Scan(&waiting); err != nil {
+			t.Fatalf("read activity: %v", err)
+		}
+		if waiting > 0 {
+			return
+		}
+	}
+	t.Fatal("nobody waits for a lock: the two transactions do not see each other")
+}
+
+// The reset has changed the user but not committed yet when the session is stored.
+func TestCreate_WaitsForARunningSignOut(t *testing.T) {
+	e := newRaceEnv(t, false)
+	tx, err := e.db.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(e.ctx) //nolint:errcheck
+	if _, err := tx.Exec(e.ctx, `UPDATE users SET auth_generation = auth_generation + 1 WHERE id = $1`, e.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	created := make(chan error, 1)
+	go func() {
+		created <- e.sessions.Create(e.ctx, testLogin(e.user.ID, hashRefreshToken(uuid.NewString()), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour)))
+	}()
+	waitForLock(t, e.db)
+	if err := tx.Commit(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-created; !errors.Is(err, user.ErrSignedOut) {
+		t.Errorf("err=%v want ErrSignedOut", err)
+	}
+	if n := countActiveSessions(t, e.db, e.user.ID); n != 0 {
+		t.Errorf("%d sessions survived the sign-out", n)
+	}
+}
+
+// The other order: a refresh is under way when the user is signed out everywhere.
+func TestRotateSession_SignOutDuringTheRotation(t *testing.T) {
+	e := newRaceEnv(t, false)
+	oldHash, newHash := hashRefreshToken(uuid.NewString()), hashRefreshToken(uuid.NewString())
+	if err := e.sessions.Create(e.ctx, testLogin(e.user.ID, oldHash, "127.0.0.1", "ua", nil, time.Now().Add(time.Hour))); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	revoked := make(chan error, 1)
+	err := e.sessions.RotateSession(e.ctx, oldHash, func(auth.StoredSession) (string, string, string, map[string]string, error) {
+		go func() { revoked <- e.sessions.RevokeAllForUser(e.ctx, e.user.ID) }()
+		waitForLock(t, e.db)
+		return newHash, "127.0.0.1", "ua", nil, nil
+	})
+	if err != nil {
+		t.Fatalf("rotate: %v", err)
+	}
+	if err := <-revoked; err != nil {
+		t.Fatalf("sign out: %v", err)
+	}
+	if n := countActiveSessions(t, e.db, e.user.ID); n != 0 {
+		t.Errorf("%d sessions survived the sign-out", n)
+	}
+	err = e.sessions.RotateSession(e.ctx, newHash, func(auth.StoredSession) (string, string, string, map[string]string, error) {
+		t.Error("a session of the old generation was offered for a refresh")
+		return "", "", "", nil, errors.New("refused")
+	})
+	if !errors.Is(err, user.ErrSignedOut) {
+		t.Errorf("refresh after the sign-out: err=%v want ErrSignedOut", err)
+	}
+}

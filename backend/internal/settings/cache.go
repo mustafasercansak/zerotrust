@@ -23,9 +23,9 @@ type Cache struct {
 	repo cacheStore
 	mu   sync.RWMutex
 	vals map[string]cachedEntry
-	// written counts Written calls, so that a query which began before a write
-	// does not put the old value back.
-	written int
+	// written counts the Written calls per key, so that a query which began before
+	// a write neither puts the old value back nor returns it.
+	written map[string]int
 }
 
 type cachedEntry struct {
@@ -34,7 +34,7 @@ type cachedEntry struct {
 }
 
 func NewCache(repo cacheStore) *Cache {
-	return &Cache{repo: repo, vals: make(map[string]cachedEntry)}
+	return &Cache{repo: repo, vals: make(map[string]cachedEntry), written: make(map[string]int)}
 }
 
 // read returns the value of key and whether there is one. When the store cannot
@@ -43,35 +43,29 @@ func NewCache(repo cacheStore) *Cache {
 func (c *Cache) read(ctx context.Context, key string) (string, bool) {
 	c.mu.RLock()
 	entry, ok := c.vals[key]
-	written := c.written
+	written := c.written[key]
 	c.mu.RUnlock()
 	if ok && time.Now().Before(entry.expires) {
 		return entry.value, true
 	}
 
 	val, err := c.repo.Get(ctx, key)
-	if errors.Is(err, ErrNotFound) {
-		c.mu.Lock()
-		if c.written == written {
-			delete(c.vals, key)
-		}
-		c.mu.Unlock()
-		return "", false
-	}
-	if err != nil {
-		c.mu.RLock()
-		entry, ok = c.vals[key] // may have been written meanwhile
-		c.mu.RUnlock()
-		slog.Warn("setting not readable", "key", key, "last_known_value_used", ok, "error", err)
-		return entry.value, ok
-	}
 
 	c.mu.Lock()
-	if c.written == written {
+	defer c.mu.Unlock()
+	switch {
+	case c.written[key] != written:
+		// Written meanwhile: whatever the query says may be from before that.
+	case err == nil:
 		c.vals[key] = cachedEntry{value: val, expires: time.Now().Add(cacheTTL)}
+	case errors.Is(err, ErrNotFound):
+		delete(c.vals, key)
 	}
-	c.mu.Unlock()
-	return val, true
+	entry, ok = c.vals[key]
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		slog.Warn("setting not readable", "key", key, "last_known_value_used", ok, "error", err)
+	}
+	return entry.value, ok
 }
 
 // Preload reads keys at startup, so that a last known value exists from the
@@ -119,9 +113,10 @@ func (c *Cache) GetBool(ctx context.Context, key string, defaultVal bool) bool {
 
 // Written takes note of a value that was just stored. The next read still queries
 // the store; if that fails, this is the last known value and not the one before.
+// Calls must come in the order in which the values were stored.
 func (c *Cache) Written(key, value string) {
 	c.mu.Lock()
 	c.vals[key] = cachedEntry{value: value}
-	c.written++
+	c.written[key]++
 	c.mu.Unlock()
 }

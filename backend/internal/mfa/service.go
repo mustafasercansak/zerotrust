@@ -38,9 +38,11 @@ type SetupResult struct {
 // *Repository satisfies it; tests may supply a stub.
 type store interface {
 	IsEnabled(ctx context.Context, userID string) (bool, error)
-	UpsertPending(ctx context.Context, userID, pendingEnc string, pendingCodes []string) error
+	// UpsertPending and Enable change nothing when the user was signed out
+	// everywhere, so that generation is no longer theirs.
+	UpsertPending(ctx context.Context, userID string, generation int64, pendingEnc string, pendingCodes []string) error
 	// Enable activates the pending secret only while it is still pendingEnc.
-	Enable(ctx context.Context, userID, pendingEnc string) error
+	Enable(ctx context.Context, userID string, generation int64, pendingEnc string) error
 	Delete(ctx context.Context, userID string) error
 	SecretEnc(ctx context.Context, userID string) (string, error)
 	PendingSecretEnc(ctx context.Context, userID string) (string, error)
@@ -86,7 +88,8 @@ func (s *Service) markUsed(ctx context.Context, userID, code string) (used bool,
 
 // Setup generates a new TOTP secret and stores it as a *pending* candidate.
 // The active secret (and enabled_at) are untouched until VerifyAndEnable succeeds.
-func (s *Service) Setup(ctx context.Context, userID, email, currentCode string) (string, string, []string, error) {
+// generation is the one the caller signed in with.
+func (s *Service) Setup(ctx context.Context, userID string, generation int64, email, currentCode string) (string, string, []string, error) {
 	enabled, err := s.repo.IsEnabled(ctx, userID)
 	if err != nil {
 		return "", "", nil, err
@@ -131,7 +134,7 @@ func (s *Service) Setup(ctx context.Context, userID, email, currentCode string) 
 		return "", "", nil, err
 	}
 
-	if err := s.repo.UpsertPending(ctx, userID, hex.EncodeToString(enc), hashedCodes); err != nil {
+	if err := s.repo.UpsertPending(ctx, userID, generation, hex.EncodeToString(enc), hashedCodes); err != nil {
 		return "", "", nil, err
 	}
 
@@ -145,7 +148,7 @@ var ErrSetupReplaced = errors.New("setup_replaced")
 // A user has one pending secret, and a later setup replaces it. candidate, from
 // auth.TOTPCandidate, names the secret this caller was shown; another one is
 // refused. An empty candidate accepts whichever secret is pending.
-func (s *Service) VerifyAndEnable(ctx context.Context, userID, code, candidate string) error {
+func (s *Service) VerifyAndEnable(ctx context.Context, userID string, generation int64, code, candidate string) error {
 	pendingEnc, err := s.repo.PendingSecretEnc(ctx, userID)
 	if err != nil {
 		return err
@@ -160,7 +163,7 @@ func (s *Service) VerifyAndEnable(ctx context.Context, userID, code, candidate s
 	if !totp.Validate(code, secret) {
 		return errors.New("invalid_code")
 	}
-	return s.repo.Enable(ctx, userID, pendingEnc)
+	return s.repo.Enable(ctx, userID, generation, pendingEnc)
 }
 
 // Disable removes TOTP from the user's account after verifying their current code.

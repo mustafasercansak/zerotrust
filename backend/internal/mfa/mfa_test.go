@@ -60,7 +60,7 @@ func TestMFAIntegration(t *testing.T) {
 	}
 
 	// 1. Setup MFA
-	qr, secret, codes, err := svc.Setup(ctx, u.ID, "mfa@example.com", "")
+	qr, secret, codes, err := svc.Setup(ctx, u.ID, 0, "mfa@example.com", "")
 	if err != nil {
 		t.Fatalf("Setup failed: %v", err)
 	}
@@ -74,13 +74,13 @@ func TestMFAIntegration(t *testing.T) {
 	}
 
 	// Try verifying with invalid code
-	err = svc.VerifyAndEnable(ctx, u.ID, "000000", "")
+	err = svc.VerifyAndEnable(ctx, u.ID, 0, "000000", "")
 	if err == nil {
 		t.Fatal("Expected error with invalid code")
 	}
 
 	// Directly insert pending to simulate state for other tests if needed
-	repo.UpsertPending(ctx, u.ID, "enc", []string{"code1"})
+	repo.UpsertPending(ctx, u.ID, 0, "enc", []string{"code1"})
 
 	// Get recovery codes
 	rc, _ := repo.RecoveryCodes(ctx, u.ID)
@@ -89,10 +89,10 @@ func TestMFAIntegration(t *testing.T) {
 	}
 
 	// Disable
-	if err := repo.Enable(ctx, u.ID, "replaced"); !errors.Is(err, ErrNotFound) {
+	if err := repo.Enable(ctx, u.ID, 0, "replaced"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("enabling a replaced candidate: err=%v want ErrNotFound", err)
 	}
-	if err := repo.Enable(ctx, u.ID, "enc"); err != nil {
+	if err := repo.Enable(ctx, u.ID, 0, "enc"); err != nil {
 		t.Fatalf("Enable failed: %v", err)
 	}
 	if enabled, err := repo.IsEnabled(ctx, u.ID); err != nil || !enabled {
@@ -126,7 +126,7 @@ func TestRecoveryCodeConcurrentUse(t *testing.T) {
 		t.Fatalf("User create failed: %v", err)
 	}
 
-	_, _, rawCodes, err := svc.Setup(ctx, u.ID, "mfa-race@example.com", "")
+	_, _, rawCodes, err := svc.Setup(ctx, u.ID, 0, "mfa-race@example.com", "")
 	if err != nil {
 		t.Fatalf("Setup failed: %v", err)
 	}
@@ -134,7 +134,7 @@ func TestRecoveryCodeConcurrentUse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PendingSecretEnc failed: %v", err)
 	}
-	if err := repo.Enable(ctx, u.ID, pendingEnc); err != nil {
+	if err := repo.Enable(ctx, u.ID, 0, pendingEnc); err != nil {
 		t.Fatalf("Enable failed: %v", err)
 	}
 
@@ -158,7 +158,7 @@ func TestRecoveryCodeConcurrentUse(t *testing.T) {
 }
 
 func TestMFAInvalidKey(t *testing.T) {
-	_, _, _, err := NewService(mockRepo{}, []byte("short"), nil).Setup(context.Background(), "id", "email", "")
+	_, _, _, err := NewService(mockRepo{}, []byte("short"), nil).Setup(context.Background(), "id", 0, "email", "")
 	if err == nil {
 		t.Fatal("Expected error with short key")
 	}

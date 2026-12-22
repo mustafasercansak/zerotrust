@@ -63,10 +63,6 @@ type fakeServiceAccountRepo struct {
 	updateDPoPRequired *bool
 }
 
-func (r *fakeServiceAccountRepo) Get(context.Context, string) (*ServiceAccount, error) {
-	return r.findResp, r.findErr
-}
-
 func (r *fakeServiceAccountRepo) Create(ctx context.Context, name, createdBy string, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error) {
 	r.createName = name
 	r.createCreatedBy = createdBy
@@ -76,14 +72,14 @@ func (r *fakeServiceAccountRepo) Create(ctx context.Context, name, createdBy str
 	return r.createSA, r.createSecret, r.createErr
 }
 
-func (r *fakeServiceAccountRepo) Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error) {
+func (r *fakeServiceAccountRepo) Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, *ServiceAccount, error) {
 	r.updateID = id
 	r.updateName = name
 	r.updateScopes = append([]string(nil), scopes...)
 	r.updateExpiresAt = expiresAt
 	r.updateActive = active
 	r.updateDPoPRequired = dpopRequired
-	return r.updateSA, r.updateErr
+	return nil, r.updateSA, r.updateErr
 }
 
 func (r *fakeServiceAccountRepo) FindByClientID(ctx context.Context, clientID string) (*ServiceAccount, error) {
@@ -96,15 +92,15 @@ func (r *fakeServiceAccountRepo) List(ctx context.Context, p ListParams) (ListRe
 	return r.listResp, r.listErr
 }
 
-func (r *fakeServiceAccountRepo) Revoke(ctx context.Context, id string) error {
+func (r *fakeServiceAccountRepo) Revoke(ctx context.Context, id string) (*ServiceAccount, error) {
 	r.revokeID = id
-	return r.revokeErr
+	return nil, r.revokeErr
 }
 
-func (r *fakeServiceAccountRepo) SetActive(ctx context.Context, id string, active bool) error {
+func (r *fakeServiceAccountRepo) SetActive(ctx context.Context, id string, active bool) (bool, error) {
 	r.setActiveID = id
 	r.setActiveValue = active
-	return r.setActiveErr
+	return false, r.setActiveErr
 }
 
 func (r *fakeServiceAccountRepo) CheckSecret(hash, secret string) bool {
@@ -268,7 +264,7 @@ func TestServiceUpdateValidatesScopesAndCallsRepository(t *testing.T) {
 	}
 	caller := &auth.Claims{Permissions: []string{"users:read"}}
 
-	sa, err := svc.Update(context.Background(), "sa1", "updated", caller, []string{"users:read"}, &expiresAt, true, nil)
+	_, sa, err := svc.Update(context.Background(), "sa1", "updated", caller, []string{"users:read"}, &expiresAt, true, nil)
 	if err != nil {
 		t.Fatalf("Update returned error: %v", err)
 	}
@@ -304,11 +300,11 @@ func TestServicePassthroughMethods(t *testing.T) {
 		t.Fatalf("List got (%+v, %v)", list, err)
 	}
 
-	if err := svc.Revoke(context.Background(), "sa1"); err != nil {
+	if _, err := svc.Revoke(context.Background(), "sa1"); err != nil {
 		t.Fatalf("Revoke returned error: %v", err)
 	}
 
-	if err := svc.SetActive(context.Background(), "sa1", true); err != nil {
+	if _, err := svc.SetActive(context.Background(), "sa1", true); err != nil {
 		t.Fatalf("SetActive returned error: %v", err)
 	}
 
@@ -346,7 +342,7 @@ func TestServiceUpdateReturnsValidationErrorWithoutCallingRepository(t *testing.
 	}
 	caller := &auth.Claims{Permissions: []string{"audit:read"}}
 
-	_, err := svc.Update(context.Background(), "sa1", "updated", caller, []string{"users:read"}, nil, true, nil)
+	_, _, err := svc.Update(context.Background(), "sa1", "updated", caller, []string{"users:read"}, nil, true, nil)
 	if !errors.Is(err, ErrForbiddenScope) {
 		t.Fatalf("Update error=%v want ErrForbiddenScope", err)
 	}

@@ -11,6 +11,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zerotrust/backend/internal/auth"
+	"github.com/zerotrust/backend/internal/user"
 	"github.com/zerotrust/backend/pkg/geoip"
 )
 
@@ -82,16 +84,29 @@ func (r *Repository) activeWindow(ctx context.Context) string {
 	return fmt.Sprintf("%d seconds", seconds)
 }
 
-// Create inserts a new session. ip is the client address (host:port or bare host).
-func (r *Repository) Create(ctx context.Context, userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) error {
-	_, err := r.db.Exec(ctx, `
-		INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, device_info, expires_at)
-		VALUES ($1, $2, $3, $4, $5, $6)
-	`, userID, tokenHash, parseAddr(ip), userAgent, normalizeDeviceInfo(deviceInfo), expiresAt)
-	if err == nil {
-		r.hub.Broadcast(userID)
+// Create stores the session of a finished login, unless the user was signed out
+// everywhere since the login began: then it returns user.ErrSignedOut.
+func (r *Repository) Create(ctx context.Context, s auth.NewSession) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
 	}
-	return err
+	defer tx.Rollback(ctx) //nolint:errcheck
+
+	if err := user.HoldGeneration(ctx, tx, s.UserID, s.Generation); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, device_info, expires_at, authenticated_at, login_id, auth_generation)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+	`, s.UserID, s.TokenHash, parseAddr(s.IP), s.UserAgent, normalizeDeviceInfo(s.DeviceInfo), s.ExpiresAt, s.AuthenticatedAt, s.LoginID, s.Generation); err != nil {
+		return err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return err
+	}
+	r.hub.Broadcast(s.UserID)
+	return nil
 }
 
 // RevokeForDevice closes older active sessions from the same device fingerprint
@@ -139,14 +154,18 @@ func (r *Repository) FindUserIDByHash(ctx context.Context, hash string) (string,
 // preventing the replay race where two concurrent refresh requests both succeed.
 //
 // The row is locked with SELECT … FOR UPDATE for the duration of the transaction.
-// generate is called inside the transaction with the owning userID; it must
-// return the new token hash, IP, user-agent, device info and expiry to store.
+// The user row is locked before it, in the same order as a sign-out everywhere
+// does it: such a sign-out either comes first and the rotation is refused, or it
+// waits and then ends the new session as well.
+// generate is called inside the transaction with the stored session; it must
+// return the new token hash, IP, user-agent and device info to store. Everything
+// else is taken over from the old session.
 // If generate returns an error, or any DB step fails, the transaction is rolled
 // back and the old session remains valid.
 func (r *Repository) RotateSession(
 	ctx context.Context,
 	oldHash string,
-	generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error),
+	generate func(current auth.StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error),
 ) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -154,17 +173,27 @@ func (r *Repository) RotateSession(
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	var userID string
-	var lastActiveAt time.Time
-	var currentExpiresAt time.Time
-	var authenticatedAt time.Time
+	// None of these three ever changes for a session.
+	var cur auth.StoredSession
 	err = tx.QueryRow(ctx, `
-		SELECT user_id, COALESCE(last_used_at, created_at), expires_at, authenticated_at FROM sessions
+		SELECT user_id, login_id::text, auth_generation FROM sessions WHERE refresh_token_hash = $1
+	`, oldHash).Scan(&cur.UserID, &cur.LoginID, &cur.Generation)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ErrNotFound
+		}
+		return err
+	}
+	if err := user.HoldGeneration(ctx, tx, cur.UserID, cur.Generation); err != nil {
+		return err
+	}
+	err = tx.QueryRow(ctx, `
+		SELECT COALESCE(last_used_at, created_at), expires_at, authenticated_at FROM sessions
 		WHERE refresh_token_hash = $1
 		  AND is_revoked = false
 		  AND expires_at > now()
 		FOR UPDATE
-	`, oldHash).Scan(&userID, &lastActiveAt, &currentExpiresAt, &authenticatedAt)
+	`, oldHash).Scan(&cur.LastActiveAt, &cur.ExpiresAt, &cur.AuthenticatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -172,7 +201,7 @@ func (r *Repository) RotateSession(
 		return err
 	}
 
-	newHash, ip, ua, deviceInfo, expiresAt, err := generate(userID, lastActiveAt, currentExpiresAt, authenticatedAt)
+	newHash, ip, ua, deviceInfo, err := generate(cur)
 	if err != nil {
 		return err
 	}
@@ -190,9 +219,9 @@ func (r *Repository) RotateSession(
 	// last_used_at = now() marks this as a rotated (confirmed-active) session so
 	// the stale-session cleanup can distinguish it from a never-refreshed initial login.
 	if _, err = tx.Exec(ctx, `
-		INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, device_info, expires_at, last_used_at, authenticated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, now(), $7)
-	`, userID, newHash, parseAddr(ip), ua, normalizeDeviceInfo(deviceInfo), expiresAt, authenticatedAt); err != nil {
+		INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, device_info, expires_at, last_used_at, authenticated_at, login_id, auth_generation)
+		VALUES ($1, $2, $3, $4, $5, $6, now(), $7, $8, $9)
+	`, cur.UserID, newHash, parseAddr(ip), ua, normalizeDeviceInfo(deviceInfo), cur.ExpiresAt, cur.AuthenticatedAt, cur.LoginID, cur.Generation); err != nil {
 		return err
 	}
 
@@ -247,27 +276,38 @@ func (r *Repository) CheckReuse(ctx context.Context, hash string) (string, error
 	return userID, nil
 }
 
-// RevokeAllForUser signs the user out everywhere. The time kept in
-// users.sessions_revoked_at also ends what this statement cannot see: a session
-// that a concurrent refresh is just creating, and OIDC grants (#82). The OIDC
-// refresh revoker, when configured, removes the stored tokens.
+// RevokeAllForUser signs the user out everywhere. The new generation also ends
+// what has no session row: access tokens, pending logins and OIDC grants (#82).
+// The OIDC refresh revoker, when configured, removes the stored tokens.
 func (r *Repository) RevokeAllForUser(ctx context.Context, userID string) error {
-	_, err := r.db.Exec(ctx, `
-		WITH signed_out AS (
-			UPDATE users SET sessions_revoked_at = clock_timestamp() WHERE id = $1
-		)
+	if err := r.revokeGeneration(ctx, userID); err != nil {
+		return err
+	}
+	r.hub.BroadcastRevokedAll(userID)
+	if r.oidc != nil {
+		return r.oidc.RevokeAllForUser(ctx, userID)
+	}
+	return nil
+}
+
+// revokeGeneration uses two statements on purpose: the second one then also sees
+// a session whose creation the first one had to wait for.
+func (r *Repository) revokeGeneration(ctx context.Context, userID string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if _, err := tx.Exec(ctx, `UPDATE users SET auth_generation = auth_generation + 1 WHERE id = $1`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
 		UPDATE sessions SET is_revoked = true, revoked_reason = 'mass_revoke'
 		WHERE user_id = $1 AND is_revoked = false
-	`, userID)
-	if err == nil {
-		r.hub.BroadcastRevokedAll(userID)
-		if r.oidc != nil {
-			if oerr := r.oidc.RevokeAllForUser(ctx, userID); oerr != nil {
-				return oerr
-			}
-		}
+	`, userID); err != nil {
+		return err
 	}
-	return err
+	return tx.Commit(ctx)
 }
 
 // RevokeOtherSessions revokes every active session for userID EXCEPT the one

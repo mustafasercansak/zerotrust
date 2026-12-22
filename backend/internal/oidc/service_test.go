@@ -32,11 +32,11 @@ func (m *mockUserReader) FindByEmail(ctx context.Context, email string) (*user.U
 func (m *mockUserReader) List(ctx context.Context, p user.ListParams) (user.ListResult, error) {
 	return user.ListResult{}, nil
 }
-func (m *mockUserReader) SetRoles(ctx context.Context, userID string, roles []string) error {
-	return nil
+func (m *mockUserReader) SetRoles(ctx context.Context, userID string, roles []string) ([]string, error) {
+	return nil, nil
 }
-func (m *mockUserReader) SetActive(ctx context.Context, userID string, active bool) error {
-	return nil
+func (m *mockUserReader) SetActive(ctx context.Context, userID string, active bool) (bool, error) {
+	return false, nil
 }
 
 func (m *mockUserReader) BulkSetActive(_ context.Context, userIDs []string, active bool) (map[string]bool, error) {

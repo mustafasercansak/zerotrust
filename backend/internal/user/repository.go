@@ -169,10 +169,10 @@ func (r *Repository) CreateWithRoles(ctx context.Context, email, passwordHash, l
 func (r *Repository) FindByID(ctx context.Context, id string) (*User, error) {
 	u := &User{}
 	err := r.db.QueryRow(ctx, `
-		SELECT id, email, first_name, last_name, avatar_object_key <> '', password_hash, locale, notify_security_emails, is_active, created_at, updated_at, sessions_revoked_at
+		SELECT id, email, first_name, last_name, avatar_object_key <> '', password_hash, locale, notify_security_emails, is_active, created_at, updated_at, auth_generation
 		FROM users WHERE id = $1
 	`, id).Scan(
-		&u.ID, &u.Email, &u.FirstName, &u.LastName, &u.HasAvatar, &u.PasswordHash, &u.Locale, &u.NotifySecurityEmails, &u.IsActive, &u.CreatedAt, &u.UpdatedAt, &u.SessionsRevokedAt,
+		&u.ID, &u.Email, &u.FirstName, &u.LastName, &u.HasAvatar, &u.PasswordHash, &u.Locale, &u.NotifySecurityEmails, &u.IsActive, &u.CreatedAt, &u.UpdatedAt, &u.AuthGeneration,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -247,10 +247,10 @@ func (r *Repository) FindByEmail(ctx context.Context, email string) (*User, erro
 	emailHash := sha256Hex(email)
 	u := &User{}
 	err := r.db.QueryRow(ctx, `
-		SELECT id, email, first_name, last_name, avatar_object_key <> '', password_hash, locale, notify_security_emails, is_active, created_at, updated_at
+		SELECT id, email, first_name, last_name, avatar_object_key <> '', password_hash, locale, notify_security_emails, is_active, created_at, updated_at, auth_generation
 		FROM users WHERE email_hash = $1
 	`, emailHash).Scan(
-		&u.ID, &u.Email, &u.FirstName, &u.LastName, &u.HasAvatar, &u.PasswordHash, &u.Locale, &u.NotifySecurityEmails, &u.IsActive, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Email, &u.FirstName, &u.LastName, &u.HasAvatar, &u.PasswordHash, &u.Locale, &u.NotifySecurityEmails, &u.IsActive, &u.CreatedAt, &u.UpdatedAt, &u.AuthGeneration,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -403,11 +403,11 @@ func (r *Repository) AssignRoleByName(ctx context.Context, userID, roleName stri
 	return err
 }
 
-// SetRoles replaces all roles for a user.
-func (r *Repository) SetRoles(ctx context.Context, userID string, roleNames []string) error {
+// SetRoles replaces all roles for a user and returns the ones it replaced.
+func (r *Repository) SetRoles(ctx context.Context, userID string, roleNames []string) (before []string, err error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback(ctx)
 
@@ -418,14 +418,19 @@ func (r *Repository) SetRoles(ctx context.Context, userID string, roleNames []st
 	for _, name := range roleNames {
 		var exists bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM roles WHERE name = $1)`, name).Scan(&exists); err != nil {
-			return err
+			return nil, err
 		}
 		if !exists {
-			return fmt.Errorf("%w: %q", ErrUnknownRole, name)
+			return nil, fmt.Errorf("%w: %q", ErrUnknownRole, name)
 		}
 		if name == adminRoleName {
 			newHasAdmin = true
 		}
+	}
+
+	// Two changes of the same user take turns, so each one sees what it replaces.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
+		return nil, err
 	}
 
 	// Enforce the last-admin invariant before mutating: if the new role set
@@ -433,23 +438,27 @@ func (r *Repository) SetRoles(ctx context.Context, userID string, roleNames []st
 	// The check must run against pre-change state. (ISSUE_LIST #34)
 	if !newHasAdmin {
 		if err := guardLastAdmin(ctx, tx, userID); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
+	before, err = rolesOf(ctx, tx, userID)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM user_roles WHERE user_id = $1`, userID); err != nil {
-		return err
+		return nil, err
 	}
 	for _, name := range roleNames {
 		if _, err := tx.Exec(ctx, `
 			INSERT INTO user_roles (user_id, role_id)
 			SELECT $1, id FROM roles WHERE name = $2
 		`, userID, name); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
-	return tx.Commit(ctx)
+	return before, tx.Commit(ctx)
 }
 
 // BulkSetActive activates or deactivates multiple user accounts in one transaction.
@@ -524,34 +533,38 @@ func (r *Repository) BulkSetActive(ctx context.Context, userIDs []string, active
 	return before, tx.Commit(ctx)
 }
 
-// SetActive activates or deactivates a user account.
-func (r *Repository) SetActive(ctx context.Context, userID string, active bool) error {
+// SetActive activates or deactivates a user account and returns what its status
+// was.
+func (r *Repository) SetActive(ctx context.Context, userID string, active bool) (before bool, err error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback(ctx)
+
+	err = tx.QueryRow(ctx, `SELECT is_active FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&before)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, err
+	}
 
 	// Deactivating the only active admin would lock the system out. Check
 	// before mutating; this rolls back trivially if it fails. (ISSUE_LIST #34)
 	if !active {
 		if err := guardLastAdmin(ctx, tx, userID); err != nil {
-			return err
+			return false, err
 		}
 	}
 
-	tag, err := tx.Exec(ctx,
+	if _, err := tx.Exec(ctx,
 		`UPDATE users SET is_active = $1, updated_at = NOW() WHERE id = $2`,
 		active, userID,
-	)
-	if err != nil {
-		return err
+	); err != nil {
+		return false, err
 	}
-	if tag.RowsAffected() == 0 {
-		return ErrNotFound
-	}
-
-	return tx.Commit(ctx)
+	return before, tx.Commit(ctx)
 }
 
 // guardLastAdmin returns ErrLastAdmin when the target user is currently the
@@ -597,7 +610,7 @@ func guardLastAdmin(ctx context.Context, tx pgx.Tx, targetUserID string) error {
 // another change came first and ErrPasswordChanged is returned.
 func (r *Repository) UpdatePassword(ctx context.Context, userID, currentHash, newHash string) error {
 	return r.replacePasswordHash(ctx, `
-		UPDATE users SET password_hash = $1, sessions_revoked_at = clock_timestamp(), updated_at = NOW()
+		UPDATE users SET password_hash = $1, auth_generation = auth_generation + 1, updated_at = NOW()
 		WHERE id = $2 AND password_hash = $3
 	`, userID, currentHash, newHash)
 }
@@ -648,7 +661,16 @@ func (r *Repository) GetPermissions(ctx context.Context, userID string) ([]strin
 }
 
 func (r *Repository) getRoles(ctx context.Context, userID string) ([]string, error) {
-	rows, err := r.db.Query(ctx, `
+	return rolesOf(ctx, r.db, userID)
+}
+
+// querier is a pool or a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func rolesOf(ctx context.Context, db querier, userID string) ([]string, error) {
+	rows, err := db.Query(ctx, `
 		SELECT ro.name FROM roles ro
 		JOIN user_roles ur ON ro.id = ur.role_id
 		WHERE ur.user_id = $1

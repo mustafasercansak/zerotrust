@@ -30,8 +30,8 @@ type UserManager interface {
 	List(ctx context.Context, p user.ListParams) (user.ListResult, error)
 	RegisterWithRoles(ctx context.Context, email, password, locale string, roles []string) (*user.User, error)
 	UpdateProfile(ctx context.Context, userID, firstName, lastName string) (*user.User, error)
-	SetRoles(ctx context.Context, userID string, roles []string) error
-	SetActive(ctx context.Context, userID string, active bool) error
+	SetRoles(ctx context.Context, userID string, roles []string) (before []string, err error)
+	SetActive(ctx context.Context, userID string, active bool) (before bool, err error)
 	BulkSetActive(ctx context.Context, userIDs []string, active bool) (before map[string]bool, err error)
 	FindByID(ctx context.Context, id string) (*user.User, error)
 }
@@ -262,8 +262,8 @@ func (h *Handler) UpdateRoles(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "role_escalation_forbidden")
 		return
 	}
-	before, beforeErr := h.userSvc.FindByID(r.Context(), userID)
-	if err := h.userSvc.SetRoles(r.Context(), userID, req.Roles); err != nil {
+	before, err := h.userSvc.SetRoles(r.Context(), userID, req.Roles)
+	if err != nil {
 		switch {
 		case errors.Is(err, user.ErrUnknownRole):
 			writeError(w, http.StatusUnprocessableEntity, "unknown_role")
@@ -274,9 +274,7 @@ func (h *Handler) UpdateRoles(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if beforeErr == nil && before != nil {
-		middleware.SetAuditChange(r.Context(), "roles", before.Roles, req.Roles)
-	}
+	middleware.SetAuditChange(r.Context(), "roles", before, req.Roles)
 	// Deauthorise existing sessions immediately so new roles take effect.
 	if h.sessions != nil {
 		if err := h.sessions.RevokeAllForUser(r.Context(), userID); err != nil {
@@ -306,8 +304,8 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	before, beforeErr := h.userSvc.FindByID(r.Context(), userID)
-	if err := h.userSvc.SetActive(r.Context(), userID, req.IsActive); err != nil {
+	before, err := h.userSvc.SetActive(r.Context(), userID, req.IsActive)
+	if err != nil {
 		switch {
 		case errors.Is(err, user.ErrNotFound):
 			writeError(w, http.StatusNotFound, "not_found")
@@ -318,9 +316,7 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if beforeErr == nil && before != nil {
-		middleware.SetAuditChange(r.Context(), "is_active", before.IsActive, req.IsActive)
-	}
+	middleware.SetAuditChange(r.Context(), "is_active", before, req.IsActive)
 	// Deactivating a user must immediately revoke all active sessions.
 	if !req.IsActive && h.sessions != nil {
 		if err := h.sessions.RevokeAllForUser(r.Context(), userID); err != nil {

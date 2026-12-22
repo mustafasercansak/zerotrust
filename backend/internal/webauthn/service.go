@@ -42,7 +42,8 @@ const ceremonySessionTTL = 5 * time.Minute
 
 // store is the persistence surface consumed by Service (*Repository satisfies it).
 type store interface {
-	Insert(ctx context.Context, userID, credentialID string, data []byte, signCount int64, name string) error
+	// Insert stores nothing when generation is no longer the user's.
+	Insert(ctx context.Context, userID string, generation int64, credentialID string, data []byte, signCount int64, name string) error
 	ListData(ctx context.Context, userID string) ([][]byte, error)
 	ListMeta(ctx context.Context, userID string) ([]CredentialMeta, error)
 	Count(ctx context.Context, userID string) (int, error)
@@ -198,8 +199,9 @@ func (s *Service) BeginRegistration(ctx context.Context, userID, name, displayNa
 }
 
 // FinishRegistration verifies the attestation response and stores the new
-// credential under the given friendly name.
-func (s *Service) FinishRegistration(ctx context.Context, userID, name, displayName, credName string, responseBody []byte) error {
+// credential under the given friendly name. generation is the one the caller
+// signed in with.
+func (s *Service) FinishRegistration(ctx context.Context, userID string, generation int64, name, displayName, credName string, responseBody []byte) error {
 	session, err := s.loadSession(ctx, regSessionKey(userID))
 	if err != nil {
 		return err
@@ -264,7 +266,7 @@ func (s *Service) FinishRegistration(ctx context.Context, userID, name, displayN
 	if err != nil {
 		return err
 	}
-	return s.repo.Insert(ctx, userID, credID, data, int64(cred.Authenticator.SignCount), credName)
+	return s.repo.Insert(ctx, userID, generation, credID, data, int64(cred.Authenticator.SignCount), credName)
 }
 
 // BeginLogin starts an assertion ceremony for the second factor and returns the

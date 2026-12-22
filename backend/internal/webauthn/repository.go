@@ -9,6 +9,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zerotrust/backend/internal/user"
 )
 
 var ErrNotFound = errors.New("webauthn_credential_not_found")
@@ -34,12 +35,24 @@ func NewRepository(db *pgxpool.Pool) *Repository {
 
 // Insert stores a newly registered credential. data is the full go-webauthn
 // Credential serialized as JSON; credentialID is its base64url-encoded raw ID.
-func (r *Repository) Insert(ctx context.Context, userID, credentialID string, data []byte, signCount int64, name string) error {
-	_, err := r.db.Exec(ctx, `
+// It returns user.ErrSignedOut when generation is no longer the user's: whoever
+// was signed in before a sign-out everywhere must not keep a way back in.
+func (r *Repository) Insert(ctx context.Context, userID string, generation int64, credentialID string, data []byte, signCount int64, name string) error {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	if err := user.HoldGeneration(ctx, tx, userID, generation); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO user_webauthn_credentials (user_id, credential_id, data, sign_count, name)
 		VALUES ($1, $2, $3, $4, $5)
-	`, userID, credentialID, data, signCount, name)
-	return err
+	`, userID, credentialID, data, signCount, name); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
 }
 
 // ListData returns the raw credential JSON blobs for a user, for use in

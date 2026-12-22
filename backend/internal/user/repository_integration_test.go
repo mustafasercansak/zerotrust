@@ -134,7 +134,7 @@ func TestRepositoryRoleMutationsAndRollback(t *testing.T) {
 		t.Fatalf("roles=%v want [admin]", u.Roles)
 	}
 
-	err = repo.SetRoles(ctx, u.ID, []string{"unknown-role"})
+	_, err = repo.SetRoles(ctx, u.ID, []string{"unknown-role"})
 	if !errors.Is(err, ErrUnknownRole) {
 		t.Fatalf("set roles err=%v want=%v", err, ErrUnknownRole)
 	}
@@ -198,13 +198,13 @@ func TestRepositoryMutationsAndListFilters(t *testing.T) {
 	if err := repo.UpgradePasswordHash(ctx, u1.ID, u1.PasswordHash, "stronger-hash"); err != nil {
 		t.Fatalf("upgrade password hash failed: %v", err)
 	}
-	if u, err := repo.FindByID(ctx, u1.ID); err != nil || u.SessionsRevokedAt != nil {
+	if u, err := repo.FindByID(ctx, u1.ID); err != nil || u.AuthGeneration != 0 {
 		t.Fatalf("an upgrade must not sign the user out: %+v err=%v", u, err)
 	}
 	if err := repo.UpdatePassword(ctx, u1.ID, "stronger-hash", "new-hash"); err != nil {
 		t.Fatalf("update password failed: %v", err)
 	}
-	if u, err := repo.FindByID(ctx, u1.ID); err != nil || u.SessionsRevokedAt == nil {
+	if u, err := repo.FindByID(ctx, u1.ID); err != nil || u.AuthGeneration != 1 {
 		t.Fatalf("a password change must sign the user out: %+v err=%v", u, err)
 	}
 	// Both were checked against a password that is no longer the stored one.
@@ -230,7 +230,7 @@ func TestRepositoryMutationsAndListFilters(t *testing.T) {
 		t.Fatal("expected HasAvatar=true after setting avatar key")
 	}
 
-	if err := repo.SetActive(ctx, u2.ID, false); err != nil {
+	if _, err := repo.SetActive(ctx, u2.ID, false); err != nil {
 		t.Fatalf("set active failed: %v", err)
 	}
 
@@ -282,7 +282,7 @@ func TestRepositoryMutationsAndListFilters(t *testing.T) {
 	if _, err := repo.UpdateAvatar(ctx, "00000000-0000-0000-0000-000000000000", "k", 1); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("update avatar missing err=%v want=%v", err, ErrNotFound)
 	}
-	if err := repo.SetActive(ctx, "00000000-0000-0000-0000-000000000000", true); !errors.Is(err, ErrNotFound) {
+	if _, err := repo.SetActive(ctx, "00000000-0000-0000-0000-000000000000", true); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("set active missing err=%v want=%v", err, ErrNotFound)
 	}
 }

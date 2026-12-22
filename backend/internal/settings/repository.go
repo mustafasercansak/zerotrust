@@ -30,13 +30,25 @@ func (r *Repository) Get(ctx context.Context, key string) (string, error) {
 	return value, nil
 }
 
-func (r *Repository) Set(ctx context.Context, key, value string) error {
-	_, err := r.db.Exec(ctx, `
+// Set stores the value and returns the one it replaced, "" if there was none.
+func (r *Repository) Set(ctx context.Context, key, value string) (before string, err error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	err = tx.QueryRow(ctx, `SELECT value FROM system_settings WHERE key = $1 FOR UPDATE`, key).Scan(&before)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO system_settings (key, value, updated_at)
 		VALUES ($1, $2, NOW())
 		ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-	`, key, value)
-	return err
+	`, key, value); err != nil {
+		return "", err
+	}
+	return before, tx.Commit(ctx)
 }
 
 func (r *Repository) All(ctx context.Context) (map[string]string, error) {

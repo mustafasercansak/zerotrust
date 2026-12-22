@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/zerotrust/backend/internal/testdb"
+	"github.com/zerotrust/backend/internal/user"
 	"github.com/zerotrust/backend/pkg/database"
 )
 
@@ -54,7 +55,7 @@ func TestRepositoryWebAuthnLifecycle(t *testing.T) {
 	}
 
 	// Insert a credential.
-	if err := repo.Insert(ctx, userID, "cred-1", []byte(`{"id":"AQ","authenticator":{"aaguid":"rZoBGXQnR9aEHPJkQASduA=="}}`), 0, "YubiKey"); err != nil {
+	if err := repo.Insert(ctx, userID, 0, "cred-1", []byte(`{"id":"AQ","authenticator":{"aaguid":"rZoBGXQnR9aEHPJkQASduA=="}}`), 0, "YubiKey"); err != nil {
 		t.Fatalf("Insert: %v", err)
 	}
 	if n, _ := repo.Count(ctx, userID); n != 1 {
@@ -62,6 +63,17 @@ func TestRepositoryWebAuthnLifecycle(t *testing.T) {
 	}
 	if exists, _ := repo.CredentialExists(ctx, "cred-1"); !exists {
 		t.Fatal("CredentialExists should be true after insert")
+	}
+
+	// Signed out everywhere since: no way back in through a new passkey.
+	if _, err := pool.Exec(ctx, `UPDATE users SET auth_generation = 1 WHERE id = $1`, userID); err != nil {
+		t.Fatal(err)
+	}
+	if err := repo.Insert(ctx, userID, 0, "cred-late", []byte(`{"id":"AQ"}`), 0, "late"); !errors.Is(err, user.ErrSignedOut) {
+		t.Errorf("Insert after the sign-out: err=%v want ErrSignedOut", err)
+	}
+	if n, _ := repo.Count(ctx, userID); n != 1 {
+		t.Errorf("Count after the refused insert = %d, want 1", n)
 	}
 
 	// ListData and ListMeta. (jsonb normalizes formatting, so compare semantically.)
