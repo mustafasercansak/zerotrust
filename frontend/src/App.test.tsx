@@ -94,5 +94,6 @@ describe("App main component", () => {
     for (const mod of modules) {
       expect(mod).toHaveProperty("default");
     }
-  });
+    // It imports every page: 3.2 s alone, but over the default 5 s in the full run.
+  }, 15_000);
 });

@@ -263,6 +263,7 @@ Check these points before the first start of a version that contains migrations 
 - **`PUBLIC_ORIGIN`** is required in `infra/.env`.
 - **JWT signing key.** The backend container now runs as user 10001. Run `make jwt-key` once; it keeps an existing key and lets this user read it.
 - **Scripts that use the admin API** with an access token must send the `refresh_token` cookie as well for actions that need step-up MFA.
+- **Rolling back below migration 000017.** Its down migration fails when a session has an empty `last_used_at`. Run `UPDATE sessions SET last_used_at = created_at WHERE last_used_at IS NULL;` first.
 
 ### Key Production Differences
 
