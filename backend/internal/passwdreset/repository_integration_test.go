@@ -83,7 +83,7 @@ func TestRepositoryCreateInvalidatesPreviousTokens(t *testing.T) {
 		t.Fatalf("active tokens=%d want=1", active)
 	}
 
-	err = repo.ConsumeAndReset(ctx, first, "new-pass")
+	_, err = repo.ConsumeAndReset(ctx, first, "new-pass")
 	if !errors.Is(err, ErrUsed) {
 		t.Fatalf("consume old token err=%v want=%v", err, ErrUsed)
 	}
@@ -110,8 +110,12 @@ func TestRepositoryConsumeAndResetSuccessRevokesSessions(t *testing.T) {
 		t.Fatalf("create reset token failed: %v", err)
 	}
 
-	if err := repo.ConsumeAndReset(ctx, rawToken, "NewPassword1!"); err != nil {
+	resetUserID, err := repo.ConsumeAndReset(ctx, rawToken, "NewPassword1!")
+	if err != nil {
 		t.Fatalf("consume and reset failed: %v", err)
+	}
+	if resetUserID != u.ID {
+		t.Fatalf("reset user=%q want=%q", resetUserID, u.ID)
 	}
 
 	var storedHash string
@@ -154,7 +158,7 @@ func TestRepositoryConsumeAndResetTokenStates(t *testing.T) {
 		t.Fatalf("create user failed: %v", err)
 	}
 
-	err = repo.ConsumeAndReset(ctx, "does-not-exist", "new-pass")
+	_, err = repo.ConsumeAndReset(ctx, "does-not-exist", "new-pass")
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("missing token err=%v want=%v", err, ErrNotFound)
 	}
@@ -170,7 +174,7 @@ func TestRepositoryConsumeAndResetTokenStates(t *testing.T) {
 		t.Fatalf("insert expired token failed: %v", err)
 	}
 
-	err = repo.ConsumeAndReset(ctx, raw, "new-pass")
+	_, err = repo.ConsumeAndReset(ctx, raw, "new-pass")
 	if !errors.Is(err, ErrExpired) {
 		t.Fatalf("expired token err=%v want=%v", err, ErrExpired)
 	}
@@ -186,7 +190,7 @@ func TestRepositoryConsumeAndReset_InvalidTokenSkipsBcrypt(t *testing.T) {
 	defer pool.Close()
 
 	oversizedPassword := string(make([]byte, 100))
-	err := repo.ConsumeAndReset(ctx, "does-not-exist-either", oversizedPassword)
+	_, err := repo.ConsumeAndReset(ctx, "does-not-exist-either", oversizedPassword)
 	if !errors.Is(err, ErrNotFound) {
 		t.Fatalf("invalid token with oversized password err=%v want=%v", err, ErrNotFound)
 	}
@@ -210,7 +214,7 @@ func TestRepositoryConsumeAndReset_ValidTokenRunsBcrypt(t *testing.T) {
 	}
 
 	oversizedPassword := string(make([]byte, 100))
-	err = repo.ConsumeAndReset(ctx, rawToken, oversizedPassword)
+	_, err = repo.ConsumeAndReset(ctx, rawToken, oversizedPassword)
 	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrExpired) || errors.Is(err, ErrUsed) {
 		t.Fatalf("expected a bcrypt error for an oversized password on a valid token, got %v", err)
 	}
@@ -236,7 +240,7 @@ func TestRepositoryConsumeAndResetReuseForbidden(t *testing.T) {
 		t.Fatalf("create reset token failed: %v", err)
 	}
 
-	err = repo.ConsumeAndReset(ctx, rawToken, password)
+	_, err = repo.ConsumeAndReset(ctx, rawToken, password)
 	if !errors.Is(err, ErrPasswordReuseForbidden) {
 		t.Fatalf("expected ErrPasswordReuseForbidden, got %v", err)
 	}

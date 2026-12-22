@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -271,6 +272,42 @@ func TestLockout(t *testing.T) {
 	svc.clearFailedAttempts(ctx, email)
 	if err := svc.checkLockout(ctx, email); err != nil {
 		t.Fatalf("expected no lockout after clear, got %v", err)
+	}
+}
+
+// TestLogin_LockoutIgnoresEmailSpelling proves that writing the same address
+// with other letter case or surrounding spaces does not open a fresh set of
+// attempts: the account lookup ignores both, so the lockout must too.
+func TestLogin_LockoutIgnoresEmailSpelling(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	reader := &countingUserReader{u: &user.User{ID: "u1", Email: "user@example.com", IsActive: true}}
+	svc := NewService(reader, nil, nil, rdb, nil, nil, nil)
+	ctx := context.Background()
+
+	for _, email := range []string{"user@example.com", "User@example.com", " user@example.com", "USER@EXAMPLE.COM", "user@Example.com "} {
+		if _, err := svc.Login(ctx, email, "wrong", "1.1.1.1", "ua", nil); !errors.Is(err, ErrInvalidCredentials) {
+			t.Fatalf("Login(%q) err=%v want ErrInvalidCredentials", email, err)
+		}
+	}
+
+	var locked *AccountLockedError
+	for _, email := range []string{"user@example.com", "uSER@example.com"} {
+		if _, err := svc.Login(ctx, email, "wrong", "1.1.1.1", "ua", nil); !errors.As(err, &locked) {
+			t.Fatalf("after five failures Login(%q) err=%v want AccountLockedError", email, err)
+		}
+	}
+	if reader.checkCalls != 5 {
+		t.Fatalf("password checks=%d want 5: a locked account must not be checked", reader.checkCalls)
+	}
+
+	if err := svc.UnlockUser(ctx, "User@Example.com"); err != nil {
+		t.Fatalf("UnlockUser: %v", err)
+	}
+	if _, err := svc.Login(ctx, "user@example.com", "wrong", "1.1.1.1", "ua", nil); !errors.Is(err, ErrInvalidCredentials) {
+		t.Fatalf("after unlock err=%v want ErrInvalidCredentials", err)
 	}
 }
 

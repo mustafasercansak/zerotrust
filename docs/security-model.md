@@ -62,7 +62,7 @@ Login, forgot-password, and registration endpoints are designed not to reveal wh
 
 ### 5. Progressive Lockout
 
-Failed login attempts are counted in Redis per email address. The lockout schedule:
+Failed login attempts are counted in Redis per email address, ignoring letter case and surrounding spaces like the account lookup does. The lockout schedule:
 
 | Failed attempts | Lockout duration |
 |---|---|

@@ -85,12 +85,13 @@ type tokenRow struct {
 // before any bcrypt work runs, so an unauthenticated caller submitting garbage
 // tokens cannot force expensive bcrypt comparisons/hashes. (ISSUE_LIST #84)
 // If any step fails the transaction is rolled back and the token remains valid.
-func (r *Repository) ConsumeAndReset(ctx context.Context, rawToken, newPassword string) error {
+// It returns the ID of the user whose password was reset.
+func (r *Repository) ConsumeAndReset(ctx context.Context, rawToken, newPassword string) (string, error) {
 	hash := hashToken(rawToken)
 
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return err
+		return "", err
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
@@ -103,15 +104,15 @@ func (r *Repository) ConsumeAndReset(ctx context.Context, rawToken, newPassword 
 	`, hash).Scan(&row.ID, &row.UserID, &row.ExpiresAt, &row.UsedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
+			return "", ErrNotFound
 		}
-		return err
+		return "", err
 	}
 	if row.UsedAt != nil {
-		return ErrUsed
+		return "", ErrUsed
 	}
 	if time.Now().After(row.ExpiresAt) {
-		return ErrExpired
+		return "", ErrExpired
 	}
 
 	// The token is now confirmed valid, unused, and unexpired — only from here
@@ -121,37 +122,40 @@ func (r *Repository) ConsumeAndReset(ctx context.Context, rawToken, newPassword 
 		SELECT password_hash FROM users WHERE id = $1::uuid
 	`, row.UserID).Scan(&currentPasswordHash)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	if bcrypt.CompareHashAndPassword([]byte(currentPasswordHash), []byte(newPassword)) == nil {
-		return ErrPasswordReuseForbidden
+		return "", ErrPasswordReuseForbidden
 	}
 
 	newHash, err := bcrypt.GenerateFromPassword([]byte(newPassword), 12)
 	if err != nil {
-		return err
+		return "", err
 	}
 
 	if _, err = tx.Exec(ctx, `
 		UPDATE password_reset_tokens SET used_at = NOW() WHERE id = $1
 	`, row.ID); err != nil {
-		return err
+		return "", err
 	}
 
 	if _, err = tx.Exec(ctx, `
 		UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2::uuid
 	`, string(newHash), row.UserID); err != nil {
-		return err
+		return "", err
 	}
 
 	if _, err = tx.Exec(ctx, `
 		UPDATE sessions SET is_revoked = true WHERE user_id = $1::uuid AND is_revoked = false
 	`, row.UserID); err != nil {
-		return err
+		return "", err
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return "", err
+	}
+	return row.UserID, nil
 }
 
 func hashToken(raw string) string {

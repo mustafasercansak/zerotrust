@@ -32,8 +32,15 @@ func NewService(repo store) *Service {
 	return &Service{repo: repo}
 }
 
+// NormalizeEmail returns the form under which an address is stored and looked
+// up. Anything keyed by email (lockout counters, cooldowns) must use it too;
+// otherwise a different spelling of the same address counts as another account.
+func NormalizeEmail(email string) string {
+	return strings.ToLower(strings.TrimSpace(email))
+}
+
 func (s *Service) Register(ctx context.Context, email, password, locale string) (*User, error) {
-	email = strings.ToLower(strings.TrimSpace(email))
+	email = NormalizeEmail(email)
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, err
@@ -42,7 +49,7 @@ func (s *Service) Register(ctx context.Context, email, password, locale string) 
 }
 
 func (s *Service) RegisterWithRoles(ctx context.Context, email, password, locale string, roles []string) (*User, error) {
-	email = strings.ToLower(strings.TrimSpace(email))
+	email = NormalizeEmail(email)
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return nil, err
@@ -51,7 +58,7 @@ func (s *Service) RegisterWithRoles(ctx context.Context, email, password, locale
 }
 
 func (s *Service) FindByEmail(ctx context.Context, email string) (*User, error) {
-	return s.repo.FindByEmail(ctx, strings.ToLower(strings.TrimSpace(email)))
+	return s.repo.FindByEmail(ctx, NormalizeEmail(email))
 }
 
 func (s *Service) FindByID(ctx context.Context, id string) (*User, error) {

@@ -4,6 +4,9 @@ import (
 	"context"
 	"encoding/hex"
 	"errors"
+	"net/url"
+	"os"
+	"strings"
 	"testing"
 
 	"github.com/alicebob/miniredis/v2"
@@ -18,6 +21,7 @@ type stubStore struct {
 	createErr    error
 	createUserID string
 	consumeErr   error
+	resetUserID  string
 }
 
 func (s *stubStore) Create(_ context.Context, userID string) (string, error) {
@@ -31,8 +35,23 @@ func (s *stubStore) Create(_ context.Context, userID string) (string, error) {
 	return "raw-token", nil
 }
 
-func (s *stubStore) ConsumeAndReset(_ context.Context, _, _ string) error {
-	return s.consumeErr
+func (s *stubStore) ConsumeAndReset(_ context.Context, _, _ string) (string, error) {
+	if s.consumeErr != nil {
+		return "", s.consumeErr
+	}
+	return s.resetUserID, nil
+}
+
+type stubSessions struct {
+	err     error
+	revoked []string
+	ctxErr  error
+}
+
+func (s *stubSessions) RevokeAllForUser(ctx context.Context, userID string) error {
+	s.revoked = append(s.revoked, userID)
+	s.ctxErr = ctx.Err()
+	return s.err
 }
 
 type stubUsers struct {
@@ -102,11 +121,45 @@ func TestReset_DBError(t *testing.T) {
 	}
 }
 
-// TestReset_Success verifies the happy path returns nil.
-func TestReset_Success(t *testing.T) {
-	svc := &Service{repo: &stubStore{}}
+// TestReset_RevokesEverySignIn proves a reset also ends what the repository's
+// transaction cannot reach (OIDC refresh tokens, open event streams), and only
+// after the password really changed.
+func TestReset_RevokesEverySignIn(t *testing.T) {
+	sessions := &stubSessions{}
+	svc := NewService(&stubStore{resetUserID: "u1"}, nil, nil, sessions)
+
+	// The password is already changed at that point, so a client that hangs up
+	// must not leave the old sign-ins alive.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := svc.Reset(ctx, "any-token", "Password1!"); err != nil {
+		t.Fatalf("Reset: %v", err)
+	}
+	if len(sessions.revoked) != 1 || sessions.revoked[0] != "u1" {
+		t.Fatalf("revoked users=%v want [u1]", sessions.revoked)
+	}
+	if sessions.ctxErr != nil {
+		t.Fatalf("revocation ran with a cancelled context: %v", sessions.ctxErr)
+	}
+}
+
+func TestReset_FailedResetRevokesNothing(t *testing.T) {
+	sessions := &stubSessions{}
+	svc := NewService(&stubStore{consumeErr: ErrExpired}, nil, nil, sessions)
+	if err := svc.Reset(context.Background(), "any-token", "Password1!"); err == nil {
+		t.Fatal("expected an error for an expired token")
+	}
+	if len(sessions.revoked) != 0 {
+		t.Fatalf("an invalid token must not end anyone's sessions, revoked=%v", sessions.revoked)
+	}
+}
+
+// TestReset_RevocationFailureKeepsTheReset verifies the caller is not told that
+// the link was invalid when the password did change.
+func TestReset_RevocationFailureKeepsTheReset(t *testing.T) {
+	svc := NewService(&stubStore{resetUserID: "u1"}, nil, nil, &stubSessions{err: errors.New("redis down")})
 	if err := svc.Reset(context.Background(), "any-token", "Password1!"); err != nil {
-		t.Errorf("unexpected error: %v", err)
+		t.Fatalf("Reset: %v", err)
 	}
 }
 
@@ -115,7 +168,7 @@ func TestSendReset(t *testing.T) {
 		repo := &stubStore{}
 		users := &stubUsers{err: user.ErrNotFound}
 		mail := &stubMailer{}
-		svc := NewService(repo, users, mail)
+		svc := NewService(repo, users, mail, &stubSessions{})
 
 		if err := svc.SendReset(context.Background(), "missing@example.com", "https://app.example.com"); err != nil {
 			t.Fatalf("SendReset error: %v", err)
@@ -132,7 +185,7 @@ func TestSendReset(t *testing.T) {
 		repo := &stubStore{createErr: errors.New("boom")}
 		users := &stubUsers{user: &user.User{ID: "u1", Email: "user@example.com", Locale: "tr"}}
 		mail := &stubMailer{}
-		svc := NewService(repo, users, mail)
+		svc := NewService(repo, users, mail, &stubSessions{})
 
 		err := svc.SendReset(context.Background(), "user@example.com", "https://app.example.com")
 		if err == nil || err.Error() != "boom" {
@@ -140,11 +193,11 @@ func TestSendReset(t *testing.T) {
 		}
 	})
 
-	t.Run("uses locale fallback and sends email", func(t *testing.T) {
+	t.Run("sends a link to the frontend reset page", func(t *testing.T) {
 		repo := &stubStore{createToken: "token-123"}
 		users := &stubUsers{user: &user.User{ID: "u1", Email: "user@example.com", Locale: ""}}
 		mail := &stubMailer{}
-		svc := NewService(repo, users, mail)
+		svc := NewService(repo, users, mail, &stubSessions{})
 
 		if err := svc.SendReset(context.Background(), "user@example.com", "https://app.example.com"); err != nil {
 			t.Fatalf("SendReset error: %v", err)
@@ -155,22 +208,22 @@ func TestSendReset(t *testing.T) {
 		if mail.to != "user@example.com" {
 			t.Fatalf("mail to=%q want=user@example.com", mail.to)
 		}
-		wantURL := "https://app.example.com/en/auth/reset-password?token=token-123"
+		wantURL := "https://app.example.com/auth/reset-password?token=token-123"
 		if mail.resetURL != wantURL {
 			t.Fatalf("resetURL=%q want=%q", mail.resetURL, wantURL)
 		}
 	})
 
-	t.Run("preserves user locale", func(t *testing.T) {
+	t.Run("link does not depend on the user locale", func(t *testing.T) {
 		repo := &stubStore{createToken: "token-456"}
 		users := &stubUsers{user: &user.User{ID: "u1", Email: "user@example.com", Locale: "tr"}}
 		mail := &stubMailer{}
-		svc := NewService(repo, users, mail)
+		svc := NewService(repo, users, mail, &stubSessions{})
 
 		if err := svc.SendReset(context.Background(), "user@example.com", "https://app.example.com"); err != nil {
 			t.Fatalf("SendReset error: %v", err)
 		}
-		wantURL := "https://app.example.com/tr/auth/reset-password?token=token-456"
+		wantURL := "https://app.example.com/auth/reset-password?token=token-456"
 		if mail.resetURL != wantURL {
 			t.Fatalf("resetURL=%q want=%q", mail.resetURL, wantURL)
 		}
@@ -180,13 +233,37 @@ func TestSendReset(t *testing.T) {
 		repo := &stubStore{createToken: "token-789"}
 		users := &stubUsers{user: &user.User{ID: "u1", Email: "user@example.com", Locale: "en"}}
 		mail := &stubMailer{err: errors.New("smtp down")}
-		svc := NewService(repo, users, mail)
+		svc := NewService(repo, users, mail, &stubSessions{})
 
 		err := svc.SendReset(context.Background(), "user@example.com", "https://app.example.com")
 		if err == nil || err.Error() != "smtp down" {
 			t.Fatalf("expected smtp down error, got %v", err)
 		}
 	})
+}
+
+// TestSendReset_LinkMatchesAFrontendRoute opens the path from the mail in the
+// router table of the SPA. An unknown path is redirected to the dashboard there,
+// which would silently lose the reset token.
+func TestSendReset_LinkMatchesAFrontendRoute(t *testing.T) {
+	mail := &stubMailer{}
+	users := &stubUsers{user: &user.User{ID: "u1", Email: "user@example.com", Locale: "tr"}}
+	svc := NewService(&stubStore{}, users, mail, &stubSessions{})
+	if err := svc.SendReset(context.Background(), "user@example.com", "https://app.example.com"); err != nil {
+		t.Fatalf("SendReset error: %v", err)
+	}
+	link, err := url.Parse(mail.resetURL)
+	if err != nil {
+		t.Fatalf("parse %q: %v", mail.resetURL, err)
+	}
+
+	app, err := os.ReadFile("../../../frontend/src/App.tsx")
+	if err != nil {
+		t.Fatalf("read the frontend routes: %v", err)
+	}
+	if !strings.Contains(string(app), `path="`+link.Path+`"`) {
+		t.Fatalf("the mail links to %s, which is not a route in App.tsx", link.Path)
+	}
 }
 
 // TestSendReset_CooldownThrottlesRepeatSends proves a second SendReset within
@@ -204,7 +281,7 @@ func TestSendReset_CooldownThrottlesRepeatSends(t *testing.T) {
 	repo := &stubStore{createToken: "token-1"}
 	users := &stubUsers{user: &user.User{ID: "u1", Email: "user@example.com", Locale: "en"}}
 	mail := &stubMailer{}
-	svc := NewService(repo, users, mail)
+	svc := NewService(repo, users, mail, &stubSessions{})
 	svc.SetRedis(rdb)
 
 	if err := svc.SendReset(context.Background(), "user@example.com", "https://app.example.com"); err != nil {
@@ -238,7 +315,7 @@ func TestSendReset_CooldownIsPerEmail(t *testing.T) {
 	repo := &stubStore{createToken: "token-1"}
 	users := &stubUsers{user: &user.User{ID: "u1", Email: "user@example.com", Locale: "en"}}
 	mail := &stubMailer{}
-	svc := NewService(repo, users, mail)
+	svc := NewService(repo, users, mail, &stubSessions{})
 	svc.SetRedis(rdb)
 
 	if err := svc.SendReset(context.Background(), "user@example.com", "https://app.example.com"); err != nil {
@@ -259,7 +336,7 @@ func TestSendReset_NoRedisConfiguredSendsEveryTime(t *testing.T) {
 	repo := &stubStore{createToken: "token-1"}
 	users := &stubUsers{user: &user.User{ID: "u1", Email: "user@example.com", Locale: "en"}}
 	mail := &stubMailer{}
-	svc := NewService(repo, users, mail)
+	svc := NewService(repo, users, mail, &stubSessions{})
 
 	for i := 0; i < 2; i++ {
 		repo.createUserID = ""

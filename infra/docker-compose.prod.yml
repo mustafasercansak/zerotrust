@@ -7,6 +7,8 @@
 #   2. Place Ed25519 private key in secrets/jwt_primary.pem
 #      (openssl genpkey -algorithm ed25519 -out secrets/jwt_primary.pem)
 #   3. Set INITIAL_ADMIN_PASSWORD_HASH in .env.admin
+#   4. Set PUBLIC_ORIGIN (https://your-host) and SMTP_HOST in .env; the backend
+#      refuses to start in production without a mail server
 
 services:
   nginx:
@@ -31,6 +33,9 @@ services:
   backend:
     restart: unless-stopped
     environment:
+      # Fixed on purpose: the base file defaults to "true", and a value left in
+      # .env must not switch the production startup guards off.
+      DEV_MODE: "false"
       TLS_ENABLED: "false"          # TLS terminated by nginx; backend stays plain HTTP internally
       COOKIES_SECURE: "true"        # browser connects via HTTPS, so Secure flag must be set
       CORS_ALLOWED_ORIGINS: "${PUBLIC_ORIGIN:-https://localhost}"
@@ -44,6 +49,7 @@ services:
       SMTP_USER: "${SMTP_USER}"
       SMTP_PASSWORD: "${SMTP_PASSWORD}"
       PUBLIC_APP_URL: "${PUBLIC_ORIGIN:-https://localhost}"
+      OIDC_ISSUER_URL: "${PUBLIC_ORIGIN:-https://localhost}"   # nginx serves UI and OIDC endpoints on one origin
       WEBAUTHN_RP_ID: "${WEBAUTHN_RP_ID:-localhost}"
       WEBAUTHN_RP_DISPLAY_NAME: "${WEBAUTHN_RP_DISPLAY_NAME:-ZeroTrust}"
       TRUSTED_PROXIES: "192.168.200.2/32"

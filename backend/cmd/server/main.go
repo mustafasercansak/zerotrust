@@ -274,7 +274,7 @@ func run(ctx context.Context, cfg config) error {
 	// Password reset also goes through the resilient/bounded mailer queue
 	// rather than firing an unbounded goroutine per request. (ISSUE_LIST #93)
 	prRepo := passwdreset.NewRepository(db)
-	prSvc := passwdreset.NewService(prRepo, userSvc, resilientMailer)
+	prSvc := passwdreset.NewService(prRepo, userSvc, resilientMailer, sessionRepo)
 	prSvc.SetRedis(rdb)
 
 	settingsRepo := settings.NewRepository(db)
@@ -1161,6 +1161,15 @@ func loadConfig() (config, error) {
 	if redisPassword == "" {
 		redisPassword = "zerotrust_secret"
 	}
+	// The issuer is signed into every OIDC token and clients compare it with the
+	// address they were configured with, so a wrong default breaks them all.
+	oidcIssuerURL := getEnv("OIDC_ISSUER_URL", "")
+	if oidcIssuerURL == "" {
+		if !devMode {
+			return config{}, fmt.Errorf("OIDC_ISSUER_URL must be configured outside DEV_MODE; set it to the public URL under which clients reach /.well-known/openid-configuration")
+		}
+		oidcIssuerURL = "http://localhost:8080"
+	}
 	origins, err := parseCORSOrigins(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000"))
 	if err != nil {
 		return config{}, err
@@ -1257,7 +1266,7 @@ func loadConfig() (config, error) {
 		WebAuthnRPID:             getEnv("WEBAUTHN_RP_ID", "localhost"),
 		WebAuthnRPDisplayName:    getEnv("WEBAUTHN_RP_DISPLAY_NAME", "ZeroTrust"),
 		GeoIPDBPath:              getEnv("GEOIP_DB_PATH", "./GeoLite2-City.mmdb"),
-		OIDCIssuerURL:            getEnv("OIDC_ISSUER_URL", "http://localhost:8080"),
+		OIDCIssuerURL:            oidcIssuerURL,
 	}, nil
 }
 

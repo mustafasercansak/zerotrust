@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -29,22 +28,29 @@ const resetCooldown = 5 * time.Minute
 // *Repository satisfies it; tests may supply a stub.
 type store interface {
 	Create(ctx context.Context, userID string) (string, error)
-	ConsumeAndReset(ctx context.Context, rawToken, newPassword string) error
+	ConsumeAndReset(ctx context.Context, rawToken, newPassword string) (userID string, err error)
 }
 
 type Service struct {
-	repo  store
-	users userFinder
-	mail  mailer.Mailer
-	rdb   *redis.Client
+	repo     store
+	users    userFinder
+	mail     mailer.Mailer
+	sessions sessionRevoker
+	rdb      *redis.Client
 }
 
 type userFinder interface {
 	FindByEmail(ctx context.Context, email string) (*user.User, error)
 }
 
-func NewService(repo store, users userFinder, mail mailer.Mailer) *Service {
-	return &Service{repo: repo, users: users, mail: mail}
+// sessionRevoker ends everything a user is signed in to, including the OIDC
+// refresh tokens held by third-party clients. *session.Repository satisfies it.
+type sessionRevoker interface {
+	RevokeAllForUser(ctx context.Context, userID string) error
+}
+
+func NewService(repo store, users userFinder, mail mailer.Mailer, sessions sessionRevoker) *Service {
+	return &Service{repo: repo, users: users, mail: mail, sessions: sessions}
 }
 
 // SetRedis wires the per-email cooldown (ISSUE_LIST #93). Without it
@@ -76,32 +82,39 @@ func (s *Service) SendReset(ctx context.Context, email, baseURL string) error {
 		return err
 	}
 
-	locale := u.Locale
-	if locale == "" {
-		locale = "en"
-	}
-	resetURL := fmt.Sprintf("%s/%s/auth/reset-password?token=%s", baseURL, locale, token)
+	// The frontend has no locale in its paths; it picks the language itself.
+	resetURL := fmt.Sprintf("%s/auth/reset-password?token=%s", baseURL, token)
 	return s.mail.SendPasswordReset(ctx, email, resetURL)
 }
 
 // Reset validates the token, updates the password, and revokes all sessions in
-// one atomic transaction. Token validation and bcrypt hashing both happen
+// one atomic transaction, then signs the user out everywhere else: OIDC refresh
+// tokens and open event streams are not part of that transaction. Token validation and bcrypt hashing both happen
 // inside the repository, in that order, so an invalid token never triggers
 // bcrypt work. (ISSUE_LIST #84) If any step fails the token is not consumed
 // and the user can retry with the same link.
 func (s *Service) Reset(ctx context.Context, rawToken, newPassword string) error {
-	if err := s.repo.ConsumeAndReset(ctx, rawToken, newPassword); err != nil {
+	userID, err := s.repo.ConsumeAndReset(ctx, rawToken, newPassword)
+	if err != nil {
 		if errors.Is(err, ErrNotFound) || errors.Is(err, ErrExpired) || errors.Is(err, ErrUsed) {
 			return errors.New("invalid_token")
 		}
 		return err
+	}
+
+	// The password has changed and the token is spent, so this must not depend on
+	// the client staying connected, and a failure must not report the link as
+	// invalid. The browser sessions are already revoked by the transaction.
+	if err := s.sessions.RevokeAllForUser(context.WithoutCancel(ctx), userID); err != nil {
+		slog.Error("password reset: revoking the user's remaining sign-ins failed; OIDC refresh tokens may still be valid",
+			"user_id", userID, "error", err)
 	}
 	return nil
 }
 
 // hashEmail keys the Redis cooldown entry without storing the raw address.
 func hashEmail(email string) string {
-	h := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(email))))
+	h := sha256.Sum256([]byte(user.NormalizeEmail(email)))
 	return hex.EncodeToString(h[:])
 }
 

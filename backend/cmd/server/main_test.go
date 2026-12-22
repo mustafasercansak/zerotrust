@@ -462,6 +462,7 @@ func TestLoadConfig_SMTPHostConfiguredAllowsDevModeFalse(t *testing.T) {
 	t.Setenv("SMTP_HOST", "smtp.example.com")
 	t.Setenv("DATABASE_URL", "postgres://user:pass@db.example.com:5432/zerotrust?sslmode=require")
 	t.Setenv("REDIS_PASSWORD", "a-strong-redis-password")
+	t.Setenv("OIDC_ISSUER_URL", "https://auth.example.com")
 	cfg, err := loadConfig()
 	if err != nil {
 		t.Fatalf("loadConfig returned error: %v", err)

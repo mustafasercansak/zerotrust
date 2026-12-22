@@ -241,7 +241,9 @@ htpasswd -bnBC 12 "" 'YourAdminPassword' | tr -d ':\n'
 make up-prod
 ```
 
-The production compose adds nginx as a reverse proxy with TLS termination. The backend and frontend containers are on an internal bridge network (`192.168.200.0/28`) and are not directly reachable from the host.
+The production compose adds nginx as a reverse proxy with TLS termination. The backend and frontend containers are on an internal bridge network (`192.168.200.0/28`) and are not directly reachable from the host. nginx sends `/api/`, `/.well-known/`, `/health` and the OIDC endpoints under `/oauth2/` to the backend; everything else, including the `/oauth2/consent` page, goes to the frontend container on port 80.
+
+Set `PUBLIC_ORIGIN` (for example `https://auth.example.com`) and `SMTP_HOST` in `infra/.env` first: the production compose turns `DEV_MODE` off, and the backend then refuses to start without a mail server.
 
 ### Key Production Differences
 
@@ -249,6 +251,8 @@ The production compose adds nginx as a reverse proxy with TLS termination. The b
 |---|---|---|
 | TLS | Off | nginx terminates TLS |
 | `COOKIES_SECURE` | `false` | `true` |
+| `DEV_MODE` | `true` | `false` (fixed) |
+| OIDC issuer | `http://localhost:8080` | `PUBLIC_ORIGIN` |
 | JWT key | Ephemeral (restarts invalidate sessions) | Persisted PEM file |
 | Backend port | Exposed on host | Internal only |
 | Registration | Off (change in .env if needed) | Off |

@@ -241,6 +241,8 @@ func (s *Service) ConfigureWebAuthn(v WebAuthnVerifier) {
 // LoginResult with MFARequired=true and a short-lived pending token; otherwise
 // it returns a full TokenPair.
 func (s *Service) Login(ctx context.Context, email, password, ip, ua string, deviceInfo map[string]string) (*LoginResult, error) {
+	email = user.NormalizeEmail(email)
+
 	if s.settings != nil {
 		if allowlist := s.settings.GetString(ctx, "ip_allowlist", ""); !isIPAllowed(ip, allowlist) {
 			return nil, ErrIPNotAllowed
@@ -1112,11 +1114,11 @@ func mfaPendingKey(hash string) string {
 }
 
 func lockoutKey(email string) string {
-	return fmt.Sprintf("login:locked:%x", sha256.Sum256([]byte(email)))
+	return fmt.Sprintf("login:locked:%x", sha256.Sum256([]byte(user.NormalizeEmail(email))))
 }
 
 func failKey(email string) string {
-	return fmt.Sprintf("login:fails:%x", sha256.Sum256([]byte(email)))
+	return fmt.Sprintf("login:fails:%x", sha256.Sum256([]byte(user.NormalizeEmail(email))))
 }
 
 func (s *Service) sessionIdleTimeout(ctx context.Context) time.Duration {

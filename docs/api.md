@@ -265,7 +265,7 @@ Consume a reset token and set a new password.
 { "token": "<from email link>", "new_password": "…" }
 ```
 
-**Response `204 No Content`**: token consumed, all sessions revoked, security alert email sent.
+**Response `204 No Content`**: token consumed, all sessions and OIDC refresh tokens revoked, security alert email sent.
 
 **Error codes:** `invalid_token`, `token_expired`, `password_too_weak`.
 

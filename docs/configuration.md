@@ -109,7 +109,7 @@ Emails (both security alerts and password resets) are sent asynchronously throug
 
 | Variable | Default | Description |
 |---|---|---|
-| `DEV_MODE` | `false` | Relaxes production-only startup guards for local development: allows booting with `DATABASE_URL`/`REDIS_PASSWORD` unset (falling back to the published local-dev defaults) and `SMTP_HOST` unset (password-reset links are logged instead of emailed), and permits plaintext SMTP delivery when a configured server offers no STARTTLS. **Never set this to `true` outside local development** — the shipped `infra/docker-compose.yml` example sets it to `true` by default; override it to `false` and configure real `DATABASE_URL`/`REDIS_PASSWORD`/`SMTP_*` values for any non-local deployment. |
+| `DEV_MODE` | `false` | Relaxes production-only startup guards for local development: allows booting with `DATABASE_URL`/`REDIS_PASSWORD` unset (falling back to the published local-dev defaults) and `SMTP_HOST` unset (password-reset links are logged instead of emailed), and permits plaintext SMTP delivery when a configured server offers no STARTTLS. **Never set this to `true` outside local development** — the base `infra/docker-compose.yml` sets it to `true` by default. `infra/docker-compose.prod.yml` (`make up-prod`) fixes it to `false`, whatever `infra/.env` says, so a production start needs real `DATABASE_URL`/`REDIS_PASSWORD`/`SMTP_*` values. Set it to `false` yourself in any other non-local deployment. |
 
 ---
 
@@ -136,7 +136,7 @@ The allowed origins for WebAuthn ceremonies are derived from `CORS_ALLOWED_ORIGI
 
 | Variable | Default | Description |
 |---|---|---|
-| `OIDC_ISSUER_URL` | `http://localhost:8080` | The issuer URL embedded in OIDC tokens and the discovery document. Must be the public-facing URL of the backend. |
+| `OIDC_ISSUER_URL` | `http://localhost:8080` | The issuer URL embedded in OIDC tokens and the discovery document. Must be the public URL under which clients reach `/.well-known/openid-configuration`. The default is only used when `DEV_MODE=true`; otherwise the server refuses to start with it unset. The production compose file sets it from `PUBLIC_ORIGIN`. |
 
 ---
 
@@ -185,7 +185,7 @@ WARN BAO_ADDR/VAULT_ADDR not set — secrets client disabled (running without en
 
 Before going to production, verify:
 
-- [ ] `DEV_MODE=false` (or unset) — the shipped docker-compose example defaults it to `true`
+- [ ] `DEV_MODE=false` (or unset) — `make up-prod` enforces it; the base compose file alone defaults it to `true`
 - [ ] `DATABASE_URL` points to a production database with a strong password
 - [ ] `REDIS_PASSWORD` is a strong random secret
 - [ ] `JWT_PRIVATE_KEY_FILE` is set to a persisted signing key (not ephemeral)
@@ -194,7 +194,7 @@ Before going to production, verify:
 - [ ] `CORS_ALLOWED_ORIGINS` lists only your actual frontend origin(s)
 - [ ] `TRUSTED_PROXIES` is set to your nginx/load-balancer IP so client IPs resolve correctly
 - [ ] `WEBAUTHN_RP_ID` matches your production domain
-- [ ] `OIDC_ISSUER_URL` is the public backend URL
+- [ ] `OIDC_ISSUER_URL` is the public backend URL (`make up-prod` takes it from `PUBLIC_ORIGIN`)
 - [ ] `PUBLIC_APP_URL` is the public frontend URL
 - [ ] `SMTP_HOST` is configured so security alert emails are delivered
 - [ ] `GEOIP_DB_PATH` points to a valid MaxMind database for anomaly detection

@@ -25,6 +25,10 @@ export default defineConfig({
       "/oauth2/authorize": { target: backendUrl, changeOrigin: true },
       "/oauth2/token": { target: backendUrl, changeOrigin: true },
       "/oauth2/userinfo": { target: backendUrl, changeOrigin: true },
+      "/oauth2/revoke": { target: backendUrl, changeOrigin: true },
+      "/oauth2/introspect": { target: backendUrl, changeOrigin: true },
+      "/oauth2/end_session": { target: backendUrl, changeOrigin: true },
+      "/oauth2/clients/": { target: backendUrl, changeOrigin: true },
     },
   },
   build: {
