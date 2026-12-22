@@ -83,10 +83,18 @@ func TestSetRoles_ConcurrentChangesReportWhatTheyReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create: %v", err)
 	}
+	// Another administrator, so that every one of the changes is allowed.
+	other, err := repo.Create(ctx, "other-admin@example.com", "hash", "en")
+	if err != nil {
+		t.Fatalf("create the other admin: %v", err)
+	}
+	if err := repo.AssignRoleByName(ctx, other.ID, "admin"); err != nil {
+		t.Fatalf("assign admin: %v", err)
+	}
 	if _, err := repo.SetRoles(ctx, u.ID, nil); err != nil {
 		t.Fatalf("clear roles: %v", err)
 	}
-	sets := [][]string{{"viewer"}, {"auditor"}, {"auditor", "viewer"}}
+	sets := [][]string{{"user"}, {"admin"}, {"admin", "user"}}
 	replaced := make(chan string, len(sets))
 	var wg sync.WaitGroup
 	for _, roles := range sets {

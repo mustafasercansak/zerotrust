@@ -1533,6 +1533,31 @@ func TestRun_AuthenticatedMeRoutes(t *testing.T) {
 		t.Fatalf("PATCH /me/password valid status=%d want=%d", pwOKResp.StatusCode, http.StatusNoContent)
 	}
 
+	// The change signs the user out everywhere, this access token included.
+	signedOutResp, err := client.Do(newAuthedRequest(http.MethodGet, "/api/v1/me", ""))
+	if err != nil {
+		t.Fatalf("GET /me after the password change: %v", err)
+	}
+	signedOutResp.Body.Close()
+	if signedOutResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("GET /me after the password change status=%d want=%d", signedOutResp.StatusCode, http.StatusUnauthorized)
+	}
+	newLoginResp, err := client.Post(base+"/api/v1/auth/login", "application/json",
+		strings.NewReader(`{"email":"me-routes@example.com","password":"NewStrong456@"}`))
+	if err != nil {
+		t.Fatalf("login with the new password: %v", err)
+	}
+	newLoginResp.Body.Close()
+	accessToken = ""
+	for _, c := range newLoginResp.Cookies() {
+		if c.Name == "access_token" {
+			accessToken = c.Value
+		}
+	}
+	if accessToken == "" {
+		t.Fatalf("login with the new password: status=%d, no access token", newLoginResp.StatusCode)
+	}
+
 	// PATCH /me/notifications: invalid JSON → 400
 	notifBadResp, err := client.Do(newAuthedRequest(http.MethodPatch, "/api/v1/me/notifications", `not-json`))
 	if err != nil {

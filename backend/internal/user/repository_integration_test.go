@@ -409,8 +409,8 @@ func TestRepositoryBulkSetActiveReportsTheOldStatus(t *testing.T) {
 	defer pool.Close()
 	ids := make([]string, 2)
 	for i, email := range []string{"bulk-a@example.com", "bulk-b@example.com"} {
-		if err := pool.QueryRow(ctx, `INSERT INTO users (email, password_hash, is_active) VALUES ($1, 'x', $2) RETURNING id::text`,
-			email, i == 0).Scan(&ids[i]); err != nil {
+		if err := pool.QueryRow(ctx, `INSERT INTO users (email, email_hash, password_hash, is_active) VALUES ($1, $2, 'x', $3) RETURNING id::text`,
+			email, sha256Hex(email), i == 0).Scan(&ids[i]); err != nil {
 			t.Fatalf("insert: %v", err)
 		}
 	}

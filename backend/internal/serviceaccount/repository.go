@@ -406,7 +406,7 @@ func (r *Repository) RotateSecret(ctx context.Context, id string, revokeOld bool
 	sa := &ServiceAccount{}
 	err = tx.QueryRow(ctx, `
 		UPDATE service_accounts
-		SET old_client_secret_hash = $2,
+		SET old_client_secret_hash = $2::text,
 		    old_secret_expires_at = CASE WHEN $2::text IS NULL THEN NULL ELSE NOW() + INTERVAL '1 hour' END,
 		    client_secret_hash = $3
 		WHERE id = $1
