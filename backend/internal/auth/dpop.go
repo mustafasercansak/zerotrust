@@ -10,7 +10,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -269,17 +268,4 @@ func GenerateDPoPProofForTest(privKey ed25519.PrivateKey, method, uri string, ac
 	token.Header["jwk"] = jwk
 
 	return token.SignedString(privKey)
-}
-
-func DPoPRequiredMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		dpop := r.Header.Get("DPoP")
-		if dpop == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(`{"error":"invalid_dpop_proof"}`))
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }

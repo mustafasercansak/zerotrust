@@ -6,9 +6,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"encoding/base64"
-	"net/http"
-	"net/http/httptest"
-	"strings"
 	"testing"
 	"time"
 
@@ -220,31 +217,5 @@ func TestCalculateJKTError(t *testing.T) {
 	_, err := auth.CalculateJKT(map[string]any{"kty": "RSA"})
 	if err == nil {
 		t.Error("expected CalculateJKT to fail for unsupported kty, got nil")
-	}
-}
-
-func TestDPoPRequiredMiddleware(t *testing.T) {
-	handler := auth.DPoPRequiredMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-
-	// Missing header
-	req1 := httptest.NewRequest("GET", "/", nil)
-	rr1 := httptest.NewRecorder()
-	handler.ServeHTTP(rr1, req1)
-	if rr1.Code != http.StatusBadRequest {
-		t.Errorf("expected 400 for missing header, got %d", rr1.Code)
-	}
-	if !strings.Contains(rr1.Body.String(), "invalid_dpop_proof") {
-		t.Errorf("unexpected error response body: %q", rr1.Body.String())
-	}
-
-	// Present header
-	req2 := httptest.NewRequest("GET", "/", nil)
-	req2.Header.Set("DPoP", "some-proof")
-	rr2 := httptest.NewRecorder()
-	handler.ServeHTTP(rr2, req2)
-	if rr2.Code != http.StatusOK {
-		t.Errorf("expected 200 for present header, got %d", rr2.Code)
 	}
 }
