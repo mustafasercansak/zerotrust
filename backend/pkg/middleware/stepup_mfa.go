@@ -52,12 +52,67 @@ func clearStepUpFailures(ctx context.Context, rdb *redis.Client, userID string) 
 	rdb.Del(ctx, stepUpAttemptsKey(userID))
 }
 
-// RequireRecentMFA enforces a recent second-factor proof for sensitive actions.
+// LiveSessions looks up the browser session behind a request. *session.Repository
+// satisfies it.
+type LiveSessions interface {
+	IsLive(ctx context.Context, userID, loginID, refreshTokenHash string) (bool, error)
+}
+
+// HasLiveSession reports whether the request comes from the browser session of
+// these claims: it carries the session's refresh cookie, and the session was not
+// ended meanwhile. An access token alone, which stays valid until it expires and
+// may also come in a header, must not profit from a step-up.
+func HasLiveSession(r *http.Request, sessions LiveSessions, claims *auth.Claims) (bool, error) {
+	c, err := r.Cookie("refresh_token")
+	if err != nil || c.Value == "" || claims.LoginID == "" {
+		return false, nil
+	}
+	if sessions == nil {
+		return false, errors.New("sessions_not_configured")
+	}
+	return sessions.IsLive(r.Context(), claims.UserID, claims.LoginID, auth.HashRefreshToken(c.Value))
+}
+
+// refuseWithoutSession answers a request that has no live session and reports
+// whether it did. 401 makes the browser refresh its tokens or sign in again.
+func refuseWithoutSession(w http.ResponseWriter, r *http.Request, sessions LiveSessions, claims *auth.Claims) bool {
+	live, err := HasLiveSession(r, sessions, claims)
+	switch {
+	case err != nil:
+		slog.Error("step-up refused: the session could not be read", "user_id", claims.UserID, "error", err)
+		writeError(w, http.StatusServiceUnavailable, "mfa_unavailable")
+	case !live:
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+	default:
+		return false
+	}
+	return true
+}
+
+// RequireLiveSession admits only requests of a live browser session. It guards the
+// endpoints that create a step-up proof.
+func RequireLiveSession(sessions LiveSessions) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims := ClaimsFrom(r.Context())
+			if claims == nil {
+				writeError(w, http.StatusUnauthorized, "unauthorized")
+				return
+			}
+			if !refuseWithoutSession(w, r, sessions, claims) {
+				next.ServeHTTP(w, r)
+			}
+		})
+	}
+}
+
+// RequireRecentMFA enforces a recent second-factor proof for sensitive actions,
+// given in the live browser session that sends the request.
 // If no recent proof exists for the current session, callers must send
 // X-MFA-Code with a valid live TOTP code, or confirm first through
 // /mfa/step-up (TOTP) or /webauthn/step-up (passkey). Pass StepUpFactors as mfa
 // so that both kinds of factor count.
-func RequireRecentMFA(mfa auth.MFAChecker, rdb *redis.Client, window time.Duration) func(http.Handler) http.Handler {
+func RequireRecentMFA(mfa auth.MFAChecker, rdb *redis.Client, sessions LiveSessions, window time.Duration) func(http.Handler) http.Handler {
 	if window <= 0 {
 		window = defaultStepUpMFAWindow
 	}
@@ -83,10 +138,8 @@ func RequireRecentMFA(mfa auth.MFAChecker, rdb *redis.Client, window time.Durati
 				return
 			}
 
-			// A token from before the login ID existed: let the browser refresh it
-			// instead of using up a code whose proof could not be kept.
-			if claims.LoginID == "" {
-				writeError(w, http.StatusUnauthorized, "unauthorized")
+			// Before the code is looked at, so that none is used up in vain.
+			if refuseWithoutSession(w, r, sessions, claims) {
 				return
 			}
 			if HasRecentMFA(r.Context(), rdb, claims) {
@@ -131,8 +184,8 @@ func RequireRecentMFA(mfa auth.MFAChecker, rdb *redis.Client, window time.Durati
 // pass through, so first-time enrollment (/mfa/setup, /mfa/verify) and passkey
 // registration remain possible; once MFA is on, the sensitive routes behind
 // this middleware require step-up (#81).
-func RequireRecentMFAIfEnabled(mfa auth.MFAChecker, rdb *redis.Client, window time.Duration) func(http.Handler) http.Handler {
-	enforced := RequireRecentMFA(mfa, rdb, window)
+func RequireRecentMFAIfEnabled(mfa auth.MFAChecker, rdb *redis.Client, sessions LiveSessions, window time.Duration) func(http.Handler) http.Handler {
+	enforced := RequireRecentMFA(mfa, rdb, sessions, window)
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			claims := ClaimsFrom(r.Context())
@@ -173,7 +226,8 @@ func recentMFAKey(claims *auth.Claims) string {
 }
 
 // HasRecentMFA reports whether the session of these claims has an active step-up
-// proof in Redis. Returns false on any error or missing data.
+// proof in Redis. Returns false on any error or missing data. Check HasLiveSession
+// as well before relying on it.
 func HasRecentMFA(ctx context.Context, rdb *redis.Client, claims *auth.Claims) bool {
 	if rdb == nil || claims == nil || claims.UserID == "" || claims.LoginID == "" {
 		return false

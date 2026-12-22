@@ -403,6 +403,14 @@ func (r *Repository) AssignRoleByName(ctx context.Context, userID, roleName stri
 	return err
 }
 
+// lockAdminCount lets changes that can take an active administrator away run one
+// after the other. Each counts the others that are left, and two of them on
+// different accounts would each count the other one. Take it before any row lock.
+func lockAdminCount(ctx context.Context, tx pgx.Tx) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(2, 0)`)
+	return err
+}
+
 // SetRoles replaces all roles for a user and returns the ones it replaced.
 func (r *Repository) SetRoles(ctx context.Context, userID string, roleNames []string) (before []string, err error) {
 	tx, err := r.db.Begin(ctx)
@@ -428,6 +436,11 @@ func (r *Repository) SetRoles(ctx context.Context, userID string, roleNames []st
 		}
 	}
 
+	if !newHasAdmin {
+		if err := lockAdminCount(ctx, tx); err != nil {
+			return nil, err
+		}
+	}
 	// Two changes of the same user take turns, so each one sees what it replaces.
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, userID); err != nil {
 		return nil, err
@@ -475,6 +488,9 @@ func (r *Repository) BulkSetActive(ctx context.Context, userIDs []string, active
 	defer tx.Rollback(ctx)
 
 	if !active {
+		if err := lockAdminCount(ctx, tx); err != nil {
+			return nil, err
+		}
 		// Count active admins that are NOT in the target set — if zero, refuse.
 		var remainingAdmins int
 		if err := tx.QueryRow(ctx, `
@@ -542,6 +558,11 @@ func (r *Repository) SetActive(ctx context.Context, userID string, active bool) 
 	}
 	defer tx.Rollback(ctx)
 
+	if !active {
+		if err := lockAdminCount(ctx, tx); err != nil {
+			return false, err
+		}
+	}
 	err = tx.QueryRow(ctx, `SELECT is_active FROM users WHERE id = $1 FOR UPDATE`, userID).Scan(&before)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, ErrNotFound

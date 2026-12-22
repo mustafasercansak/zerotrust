@@ -230,7 +230,7 @@ func TestHandler_OAuthFlow_Integration(t *testing.T) {
 	clientRepo := NewClientRepository(pool)
 	codeStore := NewAuthCodeStore(rdb)
 	oidcSvc := NewService(clientRepo, codeStore, userSvc, ks, "http://localhost", nil)
-	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", nil, nil, rdb)
+	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", nil, nil, nil, rdb)
 
 	// Test Authorize handler (redirect to consent because logged in)
 	// We mimic a valid token cookie
@@ -370,7 +370,7 @@ func TestHandler_Revoke_Integration(t *testing.T) {
 	codeStore := NewAuthCodeStore(rdb)
 	oidcSvc := NewService(clientRepo, codeStore, userSvc, ks, "http://localhost", nil)
 	authSvc := auth.NewService(userSvc, &mockSessionRepo{}, &testServiceAccountStore{}, rdb, ks, nil, nil)
-	h := NewHandler(oidcSvc, clientRepo, userSvc, authSvc, ks, "http://localhost", "http://localhost", nil, nil, rdb)
+	h := NewHandler(oidcSvc, clientRepo, userSvc, authSvc, ks, "http://localhost", "http://localhost", nil, nil, nil, rdb)
 
 	// Issue a token via the full flow
 	tokenPair, _ := auth.GenerateTokenPair(ks, u.ID, u.Email, u.Locale, nil, nil, time.Hour)
@@ -493,7 +493,7 @@ func TestHandler_AuditLogging_Consent(t *testing.T) {
 	oidcSvc := NewService(clientRepo, codeStore, userSvc, ks, "http://localhost", nil)
 
 	al := &mockAuditLogger{}
-	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", al, nil, rdb)
+	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", al, nil, nil, rdb)
 
 	tokenPair, _ := auth.GenerateTokenPair(ks, u.ID, u.Email, u.Locale, nil, nil, time.Hour)
 	cookie := &http.Cookie{Name: "access_token", Value: tokenPair.AccessToken}
@@ -806,16 +806,10 @@ type mockSessionRepo struct{}
 func (m *mockSessionRepo) Create(ctx context.Context, _ auth.NewSession) error {
 	return nil
 }
-func (m *mockSessionRepo) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
-	return nil
-}
 func (m *mockSessionRepo) RotateSession(ctx context.Context, oldHash string, generate func(current auth.StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	return nil
 }
 func (m *mockSessionRepo) Revoke(ctx context.Context, hash string) error {
-	return nil
-}
-func (m *mockSessionRepo) EvictExcessSessions(ctx context.Context, userID string, keep int) error {
 	return nil
 }
 func (m *mockSessionRepo) CheckReuse(ctx context.Context, hash string) (string, error) {
@@ -915,9 +909,11 @@ func TestHandler_Consent_RequiresStepUpWhenMFAEnabled(t *testing.T) {
 	defer rdb.Close()
 
 	ks, _ := auth.LoadOrGenerateKeyStore("", "", auth.AlgEdDSA)
+	sessions := &oneSession{}
 	h := &Handler{
 		ks:     ks,
 		mfaSvc: &mockMFAChecker{enabled: true},
+		sessions: sessions,
 		rdb:    rdb,
 		requests: NewAuthRequestStore(rdb),
 	}
@@ -926,15 +922,51 @@ func TestHandler_Consent_RequiresStepUpWhenMFAEnabled(t *testing.T) {
 	cookie := &http.Cookie{Name: "access_token", Value: tokenPair.AccessToken}
 
 	body := consentBody(t, h, AuthRequest{UserID: "user-1", ClientID: "some-client", RedirectURI: "http://localhost/cb", Scopes: []string{"openid"}, State: "s"}, true)
-	req, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(body))
-	req.AddCookie(cookie)
-	rr := httptest.NewRecorder()
-
-	h.Consent(rr, req)
-
-	if rr.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 mfa_required, got %d body=%s", rr.Code, rr.Body.String())
+	claims, err := auth.ValidateAccessToken(ks, tokenPair.AccessToken)
+	if err != nil {
+		t.Fatal(err)
 	}
+	// The proof exists, but alone it does not carry an access token whose session
+	// is not there.
+	if err := authmw.MarkRecentMFA(context.Background(), rdb, claims, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	send := func(refreshToken string) int {
+		req, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(body))
+		req.AddCookie(cookie)
+		if refreshToken != "" {
+			req.AddCookie(&http.Cookie{Name: "refresh_token", Value: refreshToken})
+		}
+		rr := httptest.NewRecorder()
+		h.Consent(rr, req)
+		return rr.Code
+	}
+	if code := send(""); code != http.StatusUnauthorized {
+		t.Errorf("without the refresh cookie: status=%d want 401", code)
+	}
+	if code := send("ended"); code != http.StatusUnauthorized {
+		t.Errorf("ended session: status=%d want 401", code)
+	}
+	sessions.err = errors.New("database down")
+	if code := send("live"); code != http.StatusServiceUnavailable {
+		t.Errorf("session unknown: status=%d want 503", code)
+	}
+	*sessions = oneSession{claims.UserID, claims.LoginID, auth.HashRefreshToken("live"), nil}
+	mr.FlushAll()
+	body = consentBody(t, h, AuthRequest{UserID: "user-1", ClientID: "some-client", RedirectURI: "http://localhost/cb", Scopes: []string{"openid"}, State: "s"}, true)
+	if code := send("live"); code != http.StatusForbidden {
+		t.Errorf("live session without a proof: status=%d want 403", code)
+	}
+}
+
+// oneSession knows a single live session.
+type oneSession struct {
+	userID, loginID, hash string
+	err                   error
+}
+
+func (s *oneSession) IsLive(_ context.Context, userID, loginID, hash string) (bool, error) {
+	return hash == s.hash && userID == s.userID && loginID == s.loginID, s.err
 }
 
 // TestHandler_Consent_InternalErrorNotLeaked verifies that a raw infrastructure
@@ -1255,7 +1287,7 @@ func TestHandler_RefreshToken_Integration(t *testing.T) {
 	codeStore := NewAuthCodeStore(rdb)
 	refreshStore := NewRefreshTokenStore(rdb)
 	oidcSvc := NewService(clientRepo, codeStore, userSvc, ks, "http://localhost", refreshStore)
-	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", nil, nil, rdb)
+	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", nil, nil, nil, rdb)
 
 	// Seed an auth code session and exchange it to obtain a refresh token
 	tokenPair, _ := auth.GenerateTokenPair(ks, u.ID, u.Email, u.Locale, nil, nil, time.Hour)

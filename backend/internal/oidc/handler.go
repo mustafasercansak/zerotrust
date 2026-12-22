@@ -57,11 +57,12 @@ type Handler struct {
 	publicAppURL string
 	auditRepo    auditLogger
 	mfaSvc       consentMFAGuard
+	sessions     authmw.LiveSessions
 	rdb          *redis.Client
 	requests     *AuthRequestStore
 }
 
-func NewHandler(svc *Service, clientRepo *ClientRepository, userSvc *user.Service, authSvc *auth.Service, ks *auth.KeyStore, issuer string, publicAppURL string, auditRepo auditLogger, mfaSvc consentMFAGuard, rdb *redis.Client) *Handler {
+func NewHandler(svc *Service, clientRepo *ClientRepository, userSvc *user.Service, authSvc *auth.Service, ks *auth.KeyStore, issuer string, publicAppURL string, auditRepo auditLogger, mfaSvc consentMFAGuard, sessions authmw.LiveSessions, rdb *redis.Client) *Handler {
 	return &Handler{
 		svc:          svc,
 		clientRepo:   clientRepo,
@@ -72,6 +73,7 @@ func NewHandler(svc *Service, clientRepo *ClientRepository, userSvc *user.Servic
 		publicAppURL: publicAppURL,
 		auditRepo:    auditRepo,
 		mfaSvc:       mfaSvc,
+		sessions:     sessions,
 		rdb:          rdb,
 		requests:     NewAuthRequestStore(rdb),
 	}
@@ -328,7 +330,7 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step-up MFA guard: if the user has a second factor, require a recent proof
-	// tied to their current session before approving third-party access.
+	// tied to their current, live session before approving third-party access.
 	if req.Approved && h.mfaSvc != nil && h.rdb != nil {
 		enabled, err := h.mfaSvc.IsEnabled(r.Context(), claims.UserID)
 		if err != nil {
@@ -336,9 +338,21 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, `{"error":"mfa_unavailable"}`, http.StatusServiceUnavailable)
 			return
 		}
-		if enabled && !authmw.HasRecentMFA(r.Context(), h.rdb, claims) {
-			http.Error(w, `{"error":"mfa_required"}`, http.StatusForbidden)
-			return
+		if enabled {
+			live, err := authmw.HasLiveSession(r, h.sessions, claims)
+			if err != nil {
+				slog.Error("consent refused: the session could not be read", "user_id", claims.UserID, "error", err)
+				http.Error(w, `{"error":"mfa_unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
+			if !live {
+				http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
+				return
+			}
+			if !authmw.HasRecentMFA(r.Context(), h.rdb, claims) {
+				http.Error(w, `{"error":"mfa_required"}`, http.StatusForbidden)
+				return
+			}
 		}
 	}
 

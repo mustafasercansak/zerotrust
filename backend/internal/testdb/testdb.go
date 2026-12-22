@@ -1,10 +1,12 @@
 package testdb
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -45,4 +47,22 @@ func ValidateDatabaseName(name string) error {
 		"database %q is not marked as a test database; use a dedicated name such as zerotrust_test",
 		name,
 	)
+}
+
+// WaitForLocks returns once n other connections of the test database wait for a
+// lock. Tests use it to be sure that two transactions really overlap.
+func WaitForLocks(t testing.TB, db *pgxpool.Pool, n int) {
+	t.Helper()
+	waiting := 0
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if err := db.QueryRow(context.Background(), `
+			SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
+		`).Scan(&waiting); err != nil {
+			t.Fatalf("read activity: %v", err)
+		}
+		if waiting >= n {
+			return
+		}
+	}
+	t.Fatalf("%d of %d transactions wait for a lock: they do not see each other", waiting, n)
 }

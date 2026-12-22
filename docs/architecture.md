@@ -124,7 +124,7 @@ Each login creates a session row containing:
 - `expires_at` — absolute expiry (enforced at refresh time)
 - `last_used_at` — updated on each successful refresh (used for idle timeout enforcement)
 
-**Session cap**: The oldest session is evicted when a user exceeds `max_sessions_per_user` (default 5). This prevents indefinite accumulation without forcing single-session semantics that frustrate multi-device users.
+**Session cap**: The oldest session is evicted when a user exceeds `max_sessions_per_user` (default 5). This prevents indefinite accumulation without forcing single-session semantics that frustrate multi-device users. A login also replaces an older session of the same device. Both happen in the transaction that stores the new session.
 
 **Reuse detection**: Rotation no longer deletes the old session row — it marks it revoked with `revoked_reason='rotation'` (other reasons include `logout`, `mass_revoke`, `revoke_others`, `revoke_by_id`, `evicted`, `stale_initial`, `device_replaced`), and `sessions.refresh_token_hash` carries a unique index. Only replaying a rotation-revoked token is treated as theft: the server revokes *all* of that user's sessions, which also invalidates the user's OIDC refresh tokens. Tokens revoked for any other reason (logout, admin action, cleanup) simply fail on replay without triggering mass revocation. This surfaces stolen refresh tokens: the legitimate user's next refresh will fail and force re-login, alerting them that something is wrong.
 

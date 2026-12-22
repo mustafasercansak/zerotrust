@@ -169,43 +169,56 @@ func TestSessionRepository_RevokeByID(t *testing.T) {
 	}
 }
 
-func TestSessionRepository_RevokeForDevice(t *testing.T) {
+func TestSessionRepository_CreateReplacesTheSessionOfTheDevice(t *testing.T) {
 	repo, userID, pool, ctx := setupSessionIntegrationRepo(t)
 	defer pool.Close()
 
 	ip, ua, dev := "10.0.0.1", "TestAgent/1.0", map[string]string{"os": "linux"}
-	if err := repo.Create(ctx, testLogin(userID, hashTok("device-token"), ip, ua, dev, time.Now().Add(time.Hour))); err != nil {
-		t.Fatalf("Create: %v", err)
+	login := func(token, ua string) string {
+		t.Helper()
+		s := testLogin(userID, hashTok(token), ip, ua, dev, time.Now().Add(time.Hour))
+		s.MaxSessions = 5
+		if err := repo.Create(ctx, s); err != nil {
+			t.Fatalf("Create %s: %v", token, err)
+		}
+		return s.TokenHash
 	}
-
-	if err := repo.RevokeForDevice(ctx, userID, ip, ua, dev); err != nil {
-		t.Fatalf("RevokeForDevice: %v", err)
-	}
-
-	sessions, _ := repo.ListForUser(ctx, userID, "")
-	if len(sessions) != 0 {
-		t.Fatalf("expected 0 sessions after device revoke, got %d", len(sessions))
+	first, other, second := login("first", ua), login("other-device", "OtherAgent/1.0"), login("second", ua)
+	for hash, want := range map[string]error{first: ErrNotFound, other: nil, second: nil} {
+		if _, err := repo.FindUserIDByHash(ctx, hash); err != want {
+			t.Errorf("session %s: err=%v want %v", hash[:6], err, want)
+		}
 	}
 }
 
-func TestSessionRepository_EvictExcessSessions(t *testing.T) {
+func TestSessionRepository_CreateEvictsExcessSessions(t *testing.T) {
 	repo, userID, pool, ctx := setupSessionIntegrationRepo(t)
 	defer pool.Close()
 
-	expiry := time.Now().Add(time.Hour)
+	login := func(i, maxSessions int) error {
+		s := testLogin(userID, hashTok(fmt.Sprintf("evict-%d", i)), "127.0.0.1", fmt.Sprintf("agent-%d", i), nil, time.Now().Add(time.Hour))
+		s.MaxSessions = maxSessions
+		return repo.Create(ctx, s)
+	}
 	for i := 0; i < 3; i++ {
-		if err := repo.Create(ctx, testLogin(userID, hashTok(fmt.Sprintf("evict-%d", i)), "127.0.0.1", "agent", nil, expiry)); err != nil {
+		if err := login(i, 0); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
-
-	if err := repo.EvictExcessSessions(ctx, userID, 1); err != nil {
-		t.Fatalf("EvictExcessSessions: %v", err)
+	if sessions, _ := repo.ListForUser(ctx, userID, ""); len(sessions) != 3 {
+		t.Fatalf("without a limit: %d sessions want 3", len(sessions))
 	}
-
+	if err := login(3, 2); err != nil {
+		t.Fatalf("Create with a limit: %v", err)
+	}
 	sessions, _ := repo.ListForUser(ctx, userID, "")
-	if len(sessions) != 1 {
-		t.Fatalf("expected 1 session after evict, got %d", len(sessions))
+	if len(sessions) != 2 {
+		t.Fatalf("sessions=%d want 2", len(sessions))
+	}
+	for i, want := range []error{ErrNotFound, ErrNotFound, nil, nil} {
+		if _, err := repo.FindUserIDByHash(ctx, hashTok(fmt.Sprintf("evict-%d", i))); err != want {
+			t.Errorf("session %d: err=%v want %v", i, err, want)
+		}
 	}
 }
 

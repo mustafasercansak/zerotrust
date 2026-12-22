@@ -8,9 +8,11 @@ RUN CGO_ENABLED=0 go build -o server ./cmd/server
 FROM alpine:3.21
 WORKDIR /app
 
+# The ID is fixed because the owner of the JWT signing key gives exactly this one
+# read access (infra/scripts/grant-key-access.sh).
 RUN apk add --no-cache ca-certificates \
-    && addgroup -S app \
-    && adduser -S app -G app
+    && addgroup -S -g 10001 app \
+    && adduser -S -u 10001 -G app app
 
 COPY --from=builder /app/server .
 COPY --from=builder /app/migrations ./migrations

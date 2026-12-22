@@ -139,7 +139,16 @@ func TestSARepository_ConcurrentUpdatesReportWhatTheyReplaced(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	const changes = 8
+	// Both changes start while the row is held, so that they really overlap.
+	hold, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Rollback(ctx) //nolint:errcheck
+	if _, err := hold.Exec(ctx, `SELECT 1 FROM service_accounts WHERE id = $1 FOR UPDATE`, sa.ID); err != nil {
+		t.Fatal(err)
+	}
+	const changes = 2
 	replaced := make(chan string, changes)
 	var wg sync.WaitGroup
 	for i := 1; i <= changes; i++ {
@@ -153,6 +162,10 @@ func TestSARepository_ConcurrentUpdatesReportWhatTheyReplaced(t *testing.T) {
 			}
 			replaced <- before.Name
 		}()
+	}
+	testdb.WaitForLocks(t, pool, changes)
+	if err := hold.Commit(ctx); err != nil {
+		t.Fatal(err)
 	}
 	wg.Wait()
 	close(replaced)

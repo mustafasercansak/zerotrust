@@ -71,20 +71,12 @@ func (s *logoutSessionStore) Create(_ context.Context, created NewSession) error
 	return s.createErr
 }
 
-func (s *logoutSessionStore) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
-	return nil
-}
-
 func (s *logoutSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	return nil
 }
 
 func (s *logoutSessionStore) Revoke(ctx context.Context, hash string) error {
 	s.revokedHash = hash
-	return nil
-}
-
-func (s *logoutSessionStore) EvictExcessSessions(ctx context.Context, userID string, keep int) error {
 	return nil
 }
 

@@ -231,7 +231,7 @@ cp your-cert.crt infra/certs/server.crt
 cp your-key.key  infra/certs/server.key
 
 # 3. Generate a persistent JWT key
-make jwt-key   # → secrets/jwt_primary.pem
+make jwt-key   # → secrets/jwt_primary.pem, readable for you and the backend (see configuration.md)
 
 # 4. Set the admin password hash in infra/.env.admin
 htpasswd -bnBC 12 "" 'YourAdminPassword' | tr -d ':\n'
@@ -261,6 +261,8 @@ Check these points before the first start of a version that contains migrations 
 - **OIDC redirect addresses.** Clients with a plain `http` address outside `localhost` receive no codes any more; register an `https` address for them.
 - **DPoP clients.** Proofs must carry the public origin in `htu`. Set `DPOP_EXPECTED_ORIGIN` if they use another address than `PUBLIC_ORIGIN`.
 - **`PUBLIC_ORIGIN`** is required in `infra/.env`.
+- **JWT signing key.** The backend container now runs as user 10001. Run `make jwt-key` once; it keeps an existing key and lets this user read it.
+- **Scripts that use the admin API** with an access token must send the `refresh_token` cookie as well for actions that need step-up MFA.
 
 ### Key Production Differences
 

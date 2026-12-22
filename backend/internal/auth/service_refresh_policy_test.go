@@ -26,10 +26,6 @@ func (s *testSessionStoreSingleWinner) Create(ctx context.Context, _ NewSession)
 	return nil
 }
 
-func (s *testSessionStoreSingleWinner) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
-	return nil
-}
-
 func (s *testSessionStoreSingleWinner) RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	s.mu.Lock()
 	if s.used {
@@ -44,10 +40,6 @@ func (s *testSessionStoreSingleWinner) RotateSession(ctx context.Context, oldHas
 }
 
 func (s *testSessionStoreSingleWinner) Revoke(ctx context.Context, hash string) error {
-	return nil
-}
-
-func (s *testSessionStoreSingleWinner) EvictExcessSessions(ctx context.Context, userID string, keep int) error {
 	return nil
 }
 
@@ -94,10 +86,6 @@ func (s *testSessionStore) Create(ctx context.Context, _ NewSession) error {
 	return nil
 }
 
-func (s *testSessionStore) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
-	return nil
-}
-
 func (s *testSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	if s.rotateErr != nil {
 		return s.rotateErr
@@ -110,10 +98,6 @@ func (s *testSessionStore) RotateSession(ctx context.Context, oldHash string, ge
 }
 
 func (s *testSessionStore) Revoke(ctx context.Context, hash string) error {
-	return nil
-}
-
-func (s *testSessionStore) EvictExcessSessions(ctx context.Context, userID string, keep int) error {
 	return nil
 }
 

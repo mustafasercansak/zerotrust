@@ -22,16 +22,10 @@ type testAnomalySessionStore struct {
 func (s *testAnomalySessionStore) Create(ctx context.Context, _ NewSession) error {
 	return nil
 }
-func (s *testAnomalySessionStore) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
-	return nil
-}
 func (s *testAnomalySessionStore) RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error {
 	return nil
 }
 func (s *testAnomalySessionStore) Revoke(ctx context.Context, hash string) error {
-	return nil
-}
-func (s *testAnomalySessionStore) EvictExcessSessions(ctx context.Context, userID string, keep int) error {
 	return nil
 }
 func (s *testAnomalySessionStore) CheckReuse(ctx context.Context, hash string) (string, error) {

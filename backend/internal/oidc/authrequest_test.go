@@ -164,6 +164,10 @@ func TestAuthorize_RefusesAStoredUnsafeRedirectURI(t *testing.T) {
 // sent away with, one from another browser just before, and the new one.
 func TestAuthorize_ReauthenticationWithinOneSecond(t *testing.T) {
 	f := newAccessFixture(t)
+	// Stay within one second, where whole seconds cannot tell the times apart.
+	for ns := time.Now().Nanosecond(); ns < 100e6 || ns > 700e6; ns = time.Now().Nanosecond() {
+		time.Sleep(10 * time.Millisecond)
+	}
 	now := time.Now()
 	current := f.tokenOfLogin(t, "current", now)
 	other := f.tokenOfLogin(t, "other-browser", now.Add(-20*time.Millisecond))
@@ -211,6 +215,25 @@ func TestSaveAnswer_UsesTheRequestUpWithTheCode(t *testing.T) {
 	}
 	if got, err := codes.GetAndConsume(ctx, "first"); err != nil || got.UserID != "u1" {
 		t.Errorf("first code: %+v err=%v", got, err)
+	}
+}
+
+// A consent whose code could not be stored must stay answerable. Redis does not
+// undo the part of a script that ran before the error.
+func TestSaveAnswer_KeepsTheRequestWhenTheCodeCannotBeStored(t *testing.T) {
+	ctx := context.Background()
+	requests := newRequestStore(t)
+	id, err := requests.Save(ctx, &AuthRequest{UserID: "u1", ClientID: "c1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	broken := &AuthCodeStore{rdb: requests.rdb, ttl: -time.Second} // refused by SET
+	answer := &AuthCodeSession{Code: "code", UserID: "u1", ClientID: "c1"}
+	if err := broken.SaveAnswer(ctx, id, answer); err == nil || err == ErrAuthRequestInvalid {
+		t.Fatalf("err=%v want the error of Redis", err)
+	}
+	if err := NewAuthCodeStore(requests.rdb).SaveAnswer(ctx, id, answer); err != nil {
+		t.Errorf("second try: %v", err)
 	}
 }
 

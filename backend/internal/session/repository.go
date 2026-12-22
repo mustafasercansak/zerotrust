@@ -84,8 +84,9 @@ func (r *Repository) activeWindow(ctx context.Context) string {
 	return fmt.Sprintf("%d seconds", seconds)
 }
 
-// Create stores the session of a finished login, unless the user was signed out
-// everywhere since the login began: then it returns user.ErrSignedOut.
+// Create stores the session of a finished login and ends the sessions it replaces.
+// If the user was signed out everywhere since the login began, it changes nothing
+// and returns user.ErrSignedOut.
 func (r *Repository) Create(ctx context.Context, s auth.NewSession) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -93,8 +94,13 @@ func (r *Repository) Create(ctx context.Context, s auth.NewSession) error {
 	}
 	defer tx.Rollback(ctx) //nolint:errcheck
 
-	if err := user.HoldGeneration(ctx, tx, s.UserID, s.Generation); err != nil {
+	if err := user.HoldGenerationAlone(ctx, tx, s.UserID, s.Generation); err != nil {
 		return err
+	}
+	if s.MaxSessions > 0 {
+		if err := endReplacedSessions(ctx, tx, s); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.Exec(ctx, `
 		INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, device_info, expires_at, authenticated_at, login_id, auth_generation)
@@ -109,10 +115,11 @@ func (r *Repository) Create(ctx context.Context, s auth.NewSession) error {
 	return nil
 }
 
-// RevokeForDevice closes older active sessions from the same device fingerprint
-// before a new login creates the replacement session.
-func (r *Repository) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
-	tag, err := r.db.Exec(ctx, `
+// endReplacedSessions closes older active sessions from the same device
+// fingerprint, and then the least recently active ones that do not fit under the
+// limit together with the new session.
+func endReplacedSessions(ctx context.Context, tx pgx.Tx, s auth.NewSession) error {
+	if _, err := tx.Exec(ctx, `
 		UPDATE sessions
 		SET is_revoked = true, last_used_at = now(), revoked_reason = 'device_replaced'
 		WHERE user_id = $1
@@ -121,11 +128,44 @@ func (r *Repository) RevokeForDevice(ctx context.Context, userID, ip, userAgent 
 		  AND ip_address IS NOT DISTINCT FROM $2
 		  AND user_agent = $3
 		  AND COALESCE(device_info, '{}'::jsonb) = $4::jsonb
-	`, userID, parseAddr(ip), userAgent, normalizeDeviceInfo(deviceInfo))
-	if err == nil && tag.RowsAffected() > 0 {
-		r.hub.Broadcast(userID)
+	`, s.UserID, parseAddr(s.IP), s.UserAgent, normalizeDeviceInfo(s.DeviceInfo)); err != nil {
+		return err
 	}
+	_, err := tx.Exec(ctx, `
+		UPDATE sessions SET is_revoked = true, revoked_reason = 'evicted'
+		WHERE user_id = $1
+		  AND is_revoked = false
+		  AND id NOT IN (
+		      SELECT id FROM sessions
+		      WHERE user_id = $1 AND is_revoked = false
+		      ORDER BY COALESCE(last_used_at, created_at) DESC
+		      LIMIT $2
+		  )
+	`, s.UserID, s.MaxSessions-1)
 	return err
+}
+
+// IsLive reports whether the refresh token with this hash belongs to the given
+// login of the user and that login still has an active session. A token that was
+// renewed a moment ago counts too: the browser may have sent the request before
+// the answer with the new one arrived.
+func (r *Repository) IsLive(ctx context.Context, userID, loginID, refreshTokenHash string) (bool, error) {
+	var live bool
+	err := r.db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM sessions
+			WHERE user_id = $1 AND login_id = $2 AND refresh_token_hash = $3
+			  AND (is_revoked = false
+			       OR (revoked_reason = 'rotation' AND COALESCE(last_used_at, created_at) > now() - $4::interval))
+		) AND EXISTS (
+			SELECT 1 FROM sessions
+			WHERE user_id = $1 AND login_id = $2
+			  AND is_revoked = false
+			  AND expires_at > now()
+			  AND COALESCE(last_used_at, created_at) > now() - $5::interval
+		)
+	`, userID, loginID, refreshTokenHash, tokenReuseGraceSQL, r.activeWindow(ctx)).Scan(&live)
+	return live, err
 }
 
 // FindUserIDByHash returns the user ID associated with the token hash if the
@@ -322,27 +362,6 @@ func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, currentHas
 	`, userID, currentHash)
 	if err == nil && tag.RowsAffected() > 0 {
 		r.hub.BroadcastRevokedOthers(userID, currentHash)
-	}
-	return err
-}
-
-// EvictExcessSessions keeps only the `keep` most recently active sessions for
-// the user and revokes the rest. Call with keep = maxAllowed-1 before creating
-// a new session so the total never exceeds maxAllowed.
-func (r *Repository) EvictExcessSessions(ctx context.Context, userID string, keep int) error {
-	_, err := r.db.Exec(ctx, `
-		UPDATE sessions SET is_revoked = true, revoked_reason = 'evicted'
-		WHERE user_id = $1
-		  AND is_revoked = false
-		  AND id NOT IN (
-		      SELECT id FROM sessions
-		      WHERE user_id = $1 AND is_revoked = false
-		      ORDER BY COALESCE(last_used_at, created_at) DESC
-		      LIMIT $2
-		  )
-	`, userID, keep)
-	if err == nil {
-		r.hub.Broadcast(userID)
 	}
 	return err
 }

@@ -106,6 +106,11 @@ type NewSession struct {
 	LoginID         string
 	Generation      int64 // the user's auth generation when the login began
 	AuthenticatedAt time.Time
+
+	// MaxSessions is how many sessions the user may have, this one included. The
+	// new session replaces an older one of the same device and, beyond the limit,
+	// the least recently active ones. 0 leaves all other sessions alone.
+	MaxSessions int
 }
 
 // StoredSession is what a refresh needs to know about the session it renews.
@@ -122,19 +127,15 @@ type StoredSession struct {
 // SessionStore persists refresh-token sessions.
 // Defined here to keep auth self-contained; implemented by session.Repository.
 type SessionStore interface {
-	// Create stores the session only while the user is active and still in its
-	// generation, checked in the same transaction; otherwise it returns
-	// user.ErrSignedOut.
+	// Create stores the session and ends the ones it replaces, only while the user
+	// is active and still in its generation. All of it is one transaction;
+	// otherwise it changes nothing and returns user.ErrSignedOut.
 	Create(ctx context.Context, s NewSession) error
-	RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error
 	// RotateSession revokes the old session and atomically creates a new one,
 	// under the same condition as Create. generate is called under a row lock.
 	RotateSession(ctx context.Context, oldHash string, generate func(current StoredSession) (newHash, ip, ua string, deviceInfo map[string]string, err error)) error
 	Revoke(ctx context.Context, hash string) error
-	// EvictExcessSessions keeps the `keep` most-recently-active sessions and
-	// revokes the rest. Call with keep = maxAllowed-1 before creating a new
-	// session to enforce a per-user session cap.
-	EvictExcessSessions(ctx context.Context, userID string, keep int) error
+
 	// CheckReuse returns the owning userID if the hash belongs to an already-
 	// used refresh token, indicating a potential token reuse attack.
 	CheckReuse(ctx context.Context, hash string) (string, error)
@@ -1087,22 +1088,14 @@ func (s *Service) completeLogin(ctx context.Context, u *user.User, ip, ua string
 	if err != nil {
 		return nil, err
 	}
-	// Enforce per-user session cap: keep the N-1 most recently active sessions,
-	// evict any older ones, then create the new session (total stays at ≤N).
 	maxSessionsPerUser := 5
 	if s.settings != nil {
-		maxSessionsPerUser = s.settings.GetInt(ctx, "max_sessions_per_user", 5)
-	}
-	if err := s.sessions.RevokeForDevice(ctx, u.ID, ip, ua, deviceInfo); err != nil {
-		slog.Error("failed to revoke existing same-device sessions on login", "user_id", u.ID, "error", err)
-	}
-	if err := s.sessions.EvictExcessSessions(ctx, u.ID, maxSessionsPerUser-1); err != nil {
-		slog.Error("failed to evict excess sessions on login", "user_id", u.ID, "error", err)
+		maxSessionsPerUser = max(s.settings.GetInt(ctx, "max_sessions_per_user", 5), 1)
 	}
 	pair.SessionExpiresAt = time.Now().Add(s.sessionAbsoluteTimeout(ctx))
 	err = s.sessions.Create(ctx, NewSession{
 		UserID: u.ID, TokenHash: hashToken(pair.RefreshToken), IP: ip, UserAgent: ua, DeviceInfo: deviceInfo, ExpiresAt: pair.SessionExpiresAt,
-		LoginID: login.id, Generation: login.generation, AuthenticatedAt: login.at,
+		LoginID: login.id, Generation: login.generation, AuthenticatedAt: login.at, MaxSessions: maxSessionsPerUser,
 	})
 	if errors.Is(err, user.ErrSignedOut) {
 		return nil, ErrInvalidCredentials
@@ -1450,6 +1443,10 @@ func (s *Service) revokeJTI(ctx context.Context, jti string, ttl time.Duration) 
 		s.rdb.Set(ctx, jtiBlocklistKey(jti), "1", ttl)
 	}
 }
+
+// HashRefreshToken returns the form in which the session store knows a refresh
+// token.
+func HashRefreshToken(token string) string { return hashToken(token) }
 
 func hashToken(token string) string {
 	h := sha256.Sum256([]byte(token))

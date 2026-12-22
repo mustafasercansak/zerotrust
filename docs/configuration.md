@@ -63,13 +63,25 @@ openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out secrets/jwt_
 # RS256
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out secrets/jwt_primary.pem
 
-# Compose mounts the key with its mode, and the backend runs as an unprivileged user.
-# The closed directory keeps other users of the host away from the key.
-chmod 700 secrets
-chmod 644 secrets/jwt_primary.pem
+# Let the backend read the key, and no other user
+bash infra/scripts/grant-key-access.sh
 ```
 
-`make secrets` and `make jwt-key` set these modes on a key they create. A key that exists already keeps its mode; if the backend stops with `JWT key load failed: ... permission denied`, run the two `chmod` commands.
+Compose mounts the key with its owner and permissions, and the backend runs as the unprivileged user 10001. `grant-key-access.sh` leaves the file with its owner (mode 600) and gives user ID 10001 read access through an access control list. This needs the `setfacl` command (package `acl`) but no root rights. Without `setfacl` it falls back to group 10001 with mode 640; an unprivileged user may not set that group, and then the script prints the `sudo` command for it.
+
+`make secrets` and `make jwt-key` run the script, `make jwt-key` also for a key that exists already. Run it again after every change of the permissions: a later `chmod 600` switches the access control list off, and the backend then stops with `JWT key load failed: ... permission denied`.
+
+When Docker maps user IDs, the user of the container has another ID on the host. Name it with `KEY_READER_ID`:
+
+| Docker setup | `KEY_READER_ID` |
+|---|---|
+| Default (rootful, no user namespaces) | `10001`, the default |
+| Rootless | first ID of the user in `/etc/subuid` + 10000, for example `110000` for `100000:65536` |
+| `userns-remap` | first ID of the remap user in `/etc/subuid` + 10001, for example `110001` |
+
+```bash
+KEY_READER_ID=110000 bash infra/scripts/grant-key-access.sh
+```
 
 ---
 

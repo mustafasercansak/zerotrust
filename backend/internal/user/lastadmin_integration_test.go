@@ -1,10 +1,13 @@
 package user
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/zerotrust/backend/internal/testdb"
 )
 
 func TestSetRoles_LastAdminInvariant(t *testing.T) {
@@ -94,7 +97,16 @@ func TestSetRoles_ConcurrentChangesReportWhatTheyReplaced(t *testing.T) {
 	if _, err := repo.SetRoles(ctx, u.ID, nil); err != nil {
 		t.Fatalf("clear roles: %v", err)
 	}
-	sets := [][]string{{"user"}, {"admin"}, {"admin", "user"}}
+	// Both changes start while the row is held, so that they really overlap.
+	hold, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Rollback(ctx) //nolint:errcheck
+	if _, err := hold.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, u.ID); err != nil {
+		t.Fatal(err)
+	}
+	sets := [][]string{{"user"}, {"admin"}}
 	replaced := make(chan string, len(sets))
 	var wg sync.WaitGroup
 	for _, roles := range sets {
@@ -109,6 +121,10 @@ func TestSetRoles_ConcurrentChangesReportWhatTheyReplaced(t *testing.T) {
 			replaced <- strings.Join(before, ",")
 		}()
 	}
+	testdb.WaitForLocks(t, pool, len(sets))
+	if err := hold.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
 	wg.Wait()
 	close(replaced)
 	seen := map[string]bool{}
@@ -122,5 +138,81 @@ func TestSetRoles_ConcurrentChangesReportWhatTheyReplaced(t *testing.T) {
 		if before, err := repo.SetActive(ctx, u.ID, !want); err != nil || before != want {
 			t.Errorf("SetActive: before=%v err=%v want %v", before, err, want)
 		}
+	}
+}
+
+// Two administrators are taken away at the same time, each by its own change. Both
+// changes have counted the administrators that are left before either is stored.
+func TestLastAdmin_ConcurrentChangesOfDifferentAdmins(t *testing.T) {
+	removeRole := func(r *Repository, ctx context.Context, id string) error {
+		_, err := r.SetRoles(ctx, id, []string{"user"})
+		return err
+	}
+	deactivate := func(r *Repository, ctx context.Context, id string) error {
+		_, err := r.SetActive(ctx, id, false)
+		return err
+	}
+	deactivateBulk := func(r *Repository, ctx context.Context, id string) error {
+		_, err := r.BulkSetActive(ctx, []string{id}, false)
+		return err
+	}
+	type change = func(*Repository, context.Context, string) error
+	for name, changes := range map[string][2]change{
+		"role and role":     {removeRole, removeRole},
+		"status and status": {deactivate, deactivate},
+		"bulk and bulk":     {deactivateBulk, deactivateBulk},
+		"role and status":   {removeRole, deactivate},
+		"status and bulk":   {deactivate, deactivateBulk},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repo, pool, ctx := setupUserRepository(t)
+			defer pool.Close()
+			var ids [2]string
+			for i, email := range []string{"first-admin@example.com", "second-admin@example.com"} {
+				u, err := repo.Create(ctx, email, "hash", "en")
+				if err != nil {
+					t.Fatalf("create: %v", err)
+				}
+				if err := repo.AssignRoleByName(ctx, u.ID, "admin"); err != nil {
+					t.Fatalf("assign admin: %v", err)
+				}
+				ids[i] = u.ID
+			}
+			// Reading and row locks still work, storing has to wait.
+			hold, err := pool.Begin(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer hold.Rollback(ctx) //nolint:errcheck
+			if _, err := hold.Exec(ctx, `LOCK TABLE users, user_roles IN SHARE MODE`); err != nil {
+				t.Fatal(err)
+			}
+			results := make(chan error, 2)
+			for i, change := range changes {
+				go func() { results <- change(repo, ctx, ids[i]) }()
+			}
+			testdb.WaitForLocks(t, pool, 2)
+			if err := hold.Commit(ctx); err != nil {
+				t.Fatal(err)
+			}
+			refused := 0
+			for range changes {
+				if err := <-results; errors.Is(err, ErrLastAdmin) {
+					refused++
+				} else if err != nil {
+					t.Errorf("change: %v", err)
+				}
+			}
+			var left int
+			if err := pool.QueryRow(ctx, `
+				SELECT count(*) FROM users u JOIN user_roles ur ON ur.user_id = u.id JOIN roles r ON r.id = ur.role_id
+				WHERE r.name = 'admin' AND u.is_active
+			`).Scan(&left); err != nil {
+				t.Fatal(err)
+			}
+			if left != 1 || refused != 1 {
+				t.Errorf("active administrators=%d refused changes=%d want 1 and 1", left, refused)
+			}
+		})
 	}
 }

@@ -86,12 +86,17 @@ func (s *AuthRequestStore) Peek(ctx context.Context, id string) (*AuthRequest, e
 // answerWithCode replaces a pending request by the authorization code that
 // answers it, in one step: one consent gives one code, and a consent whose code
 // was not stored can be given again. The second condition lets a command pass that
-// is repeated because its reply was lost.
+// is repeated because its reply was lost. SET comes first: Redis does not undo a
+// script that fails halfway, and the request must survive a code that could not be
+// stored. When the browser loses the answer after both, the user starts again at
+// the client; the code is not kept for a second answer, because whoever repeats
+// the request would then receive it too.
 var answerWithCode = redis.NewScript(`
-if redis.call('DEL', KEYS[1]) == 0 and redis.call('EXISTS', KEYS[2]) == 0 then
+if redis.call('EXISTS', KEYS[1]) == 0 and redis.call('EXISTS', KEYS[2]) == 0 then
 	return 0
 end
 redis.call('SET', KEYS[2], ARGV[1], 'PX', ARGV[2])
+redis.call('DEL', KEYS[1])
 return 1
 `)
 

@@ -17,10 +17,20 @@ var ErrSignedOut = errors.New("signed_out_everywhere")
 // sees everything tx stored. Lock the user before any row that a sign-out
 // changes after it, such as a session; otherwise the two can block each other.
 func HoldGeneration(ctx context.Context, tx pgx.Tx, userID string, generation int64) error {
+	return holdGeneration(ctx, tx, userID, generation, "FOR SHARE")
+}
+
+// HoldGenerationAlone is HoldGeneration for a transaction that also decides about
+// other sessions of the user: two of them take turns.
+func HoldGenerationAlone(ctx context.Context, tx pgx.Tx, userID string, generation int64) error {
+	return holdGeneration(ctx, tx, userID, generation, "FOR NO KEY UPDATE")
+}
+
+func holdGeneration(ctx context.Context, tx pgx.Tx, userID string, generation int64, lock string) error {
 	var one int
 	err := tx.QueryRow(ctx, `
-		SELECT 1 FROM users WHERE id = $1 AND is_active AND auth_generation = $2 FOR SHARE
-	`, userID, generation).Scan(&one)
+		SELECT 1 FROM users WHERE id = $1 AND is_active AND auth_generation = $2 `+lock,
+		userID, generation).Scan(&one)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return ErrSignedOut
 	}

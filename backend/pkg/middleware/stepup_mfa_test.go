@@ -39,6 +39,17 @@ func (m *mockMFAChecker) VerifyAndEnable(ctx context.Context, userID string, _ i
 	return nil
 }
 
+// everySession treats every refresh cookie as that of a live session.
+type everySession struct{}
+
+func (everySession) IsLive(context.Context, string, string, string) (bool, error) { return true, nil }
+
+func browserRequest(ctx context.Context) *http.Request {
+	req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "rt"})
+	return req
+}
+
 func TestRequireRecentMFA_BruteForceLimit(t *testing.T) {
 	mr, _ := miniredis.Run()
 	defer mr.Close()
@@ -50,12 +61,12 @@ func TestRequireRecentMFA_BruteForceLimit(t *testing.T) {
 
 	// MFA enabled, but the supplied code is always wrong.
 	mfa := &mockMFAChecker{enabled: true, valid: false}
-	handler := RequireRecentMFA(mfa, rdb, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := RequireRecentMFA(mfa, rdb, everySession{}, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
 	send := func(code string) int {
-		req := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+		req := browserRequest(ctx)
 		req.Header.Set("X-MFA-Code", code)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
@@ -85,11 +96,11 @@ func TestRequireRecentMFA_SuccessResetsBruteForceCounter(t *testing.T) {
 	ctx := context.WithValue(context.Background(), ClaimsKey, claims)
 
 	mfa := &mockMFAChecker{enabled: true, valid: false}
-	handler := RequireRecentMFA(mfa, rdb, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := RequireRecentMFA(mfa, rdb, everySession{}, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	send := func(code string) int {
-		req := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+		req := browserRequest(ctx)
 		req.Header.Set("X-MFA-Code", code)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
@@ -134,7 +145,7 @@ func TestRequireRecentMFA(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 
 	mfa := &mockMFAChecker{enabled: true, valid: true}
-	handler := RequireRecentMFA(mfa, rdb, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	handler := RequireRecentMFA(mfa, rdb, everySession{}, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 
@@ -151,8 +162,8 @@ func TestRequireRecentMFA(t *testing.T) {
 
 	// MFA disabled
 	mfaDisabled := &mockMFAChecker{enabled: false}
-	handlerDisabled := RequireRecentMFA(mfaDisabled, rdb, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	req2 := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	handlerDisabled := RequireRecentMFA(mfaDisabled, rdb, everySession{}, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	req2 := browserRequest(ctx)
 	rr2 := httptest.NewRecorder()
 	handlerDisabled.ServeHTTP(rr2, req2)
 	if rr2.Code != http.StatusForbidden {
@@ -160,7 +171,7 @@ func TestRequireRecentMFA(t *testing.T) {
 	}
 
 	// Missing code
-	req4 := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	req4 := browserRequest(ctx)
 	rr4 := httptest.NewRecorder()
 	handler.ServeHTTP(rr4, req4)
 	if rr4.Code != http.StatusForbidden {
@@ -168,7 +179,7 @@ func TestRequireRecentMFA(t *testing.T) {
 	}
 
 	// Valid code
-	req5 := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	req5 := browserRequest(ctx)
 	req5.Header.Set("X-MFA-Code", "123456")
 	rr5 := httptest.NewRecorder()
 	handler.ServeHTTP(rr5, req5)
@@ -177,7 +188,7 @@ func TestRequireRecentMFA(t *testing.T) {
 	}
 
 	// Try again without code (should pass via recent MFA marker)
-	req6 := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	req6 := browserRequest(ctx)
 	rr6 := httptest.NewRecorder()
 	handler.ServeHTTP(rr6, req6)
 	if rr6.Code != http.StatusOK {
@@ -195,8 +206,8 @@ func TestRequireRecentMFA_EdgeCases(t *testing.T) {
 	ctx := context.WithValue(context.Background(), ClaimsKey, claims)
 
 	// 1. MFA checker is nil
-	handlerNilMFA := RequireRecentMFA(nil, rdb, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	req1 := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	handlerNilMFA := RequireRecentMFA(nil, rdb, everySession{}, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	req1 := browserRequest(ctx)
 	rr1 := httptest.NewRecorder()
 	handlerNilMFA.ServeHTTP(rr1, req1)
 	if rr1.Code != http.StatusServiceUnavailable {
@@ -205,8 +216,8 @@ func TestRequireRecentMFA_EdgeCases(t *testing.T) {
 
 	// 2. Redis client is nil
 	mfa := &mockMFAChecker{enabled: true, valid: true}
-	handlerNilRdb := RequireRecentMFA(mfa, nil, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	req2 := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	handlerNilRdb := RequireRecentMFA(mfa, nil, everySession{}, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	req2 := browserRequest(ctx)
 	rr2 := httptest.NewRecorder()
 	handlerNilRdb.ServeHTTP(rr2, req2)
 	if rr2.Code != http.StatusServiceUnavailable {
@@ -215,8 +226,8 @@ func TestRequireRecentMFA_EdgeCases(t *testing.T) {
 
 	// 3. Redis error during marking
 	badRdb := redis.NewClient(&redis.Options{Addr: "127.0.0.1:23456"}) // invalid port to cause connection error
-	handlerBadRdb := RequireRecentMFA(mfa, badRdb, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
-	req3 := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+	handlerBadRdb := RequireRecentMFA(mfa, badRdb, everySession{}, 0)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	req3 := browserRequest(ctx)
 	req3.Header.Set("X-MFA-Code", "123456")
 	rr3 := httptest.NewRecorder()
 	handlerBadRdb.ServeHTTP(rr3, req3)
@@ -242,20 +253,20 @@ func TestRequireRecentMFAIfEnabled(t *testing.T) {
 	})
 
 	send := func(handler http.Handler) int {
-		req := httptest.NewRequest("GET", "/", nil).WithContext(ctx)
+		req := browserRequest(ctx)
 		rr := httptest.NewRecorder()
 		handler.ServeHTTP(rr, req)
 		return rr.Code
 	}
 
 	// MFA disabled → passes through even without any proof.
-	disabled := RequireRecentMFAIfEnabled(&mockMFAChecker{enabled: false}, rdb, 0)(ok)
+	disabled := RequireRecentMFAIfEnabled(&mockMFAChecker{enabled: false}, rdb, everySession{}, 0)(ok)
 	if got := send(disabled); got != http.StatusOK {
 		t.Errorf("MFA-disabled user must pass through, got %d", got)
 	}
 
 	// MFA enabled, no proof and no X-MFA-Code → 403 mfa_required.
-	enabled := RequireRecentMFAIfEnabled(&mockMFAChecker{enabled: true, valid: true}, rdb, 0)(ok)
+	enabled := RequireRecentMFAIfEnabled(&mockMFAChecker{enabled: true, valid: true}, rdb, everySession{}, 0)(ok)
 	if got := send(enabled); got != http.StatusForbidden {
 		t.Errorf("MFA-enabled user without proof must get 403, got %d", got)
 	}
@@ -291,13 +302,13 @@ func TestStepUp_UnknownFactorsRefuseTheRequest(t *testing.T) {
 		"TOTP unknown, passkey found":  {StepUpFactors(broken, passkeyOwners{"user1": true}), http.StatusForbidden},
 	} {
 		for kind, mw := range map[string]func(http.Handler) http.Handler{
-			"always":     RequireRecentMFA(tc.factors, rdb, 0),
-			"if enabled": RequireRecentMFAIfEnabled(tc.factors, rdb, 0),
+			"always":     RequireRecentMFA(tc.factors, rdb, everySession{}, 0),
+			"if enabled": RequireRecentMFAIfEnabled(tc.factors, rdb, everySession{}, 0),
 		} {
 			t.Run(name+"/"+kind, func(t *testing.T) {
 				called := false
 				ctx := context.WithValue(context.Background(), ClaimsKey, &auth.Claims{UserID: "user1", LoginID: "login1"})
-				req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+				req := browserRequest(ctx)
 				rr := httptest.NewRecorder()
 				mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })).ServeHTTP(rr, req)
 				if called || rr.Code != tc.want {
@@ -318,7 +329,7 @@ func TestStepUpFactors_PasskeyCounts(t *testing.T) {
 	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
 	status := func(mw func(http.Handler) http.Handler, userID string) int {
 		ctx := context.WithValue(context.Background(), ClaimsKey, &auth.Claims{UserID: userID, LoginID: "login-" + userID})
-		req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+		req := browserRequest(ctx)
 		rr := httptest.NewRecorder()
 		mw(ok).ServeHTTP(rr, req)
 		return rr.Code
@@ -329,8 +340,8 @@ func TestStepUpFactors_PasskeyCounts(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			mr.FlushAll()
 			factors := StepUpFactors(totp, passkeys)
-			always := RequireRecentMFA(factors, rdb, 0)
-			ifEnabled := RequireRecentMFAIfEnabled(factors, rdb, 0)
+			always := RequireRecentMFA(factors, rdb, everySession{}, 0)
+			ifEnabled := RequireRecentMFAIfEnabled(factors, rdb, everySession{}, 0)
 
 			if got := status(ifEnabled, "passkey-user"); got != http.StatusForbidden {
 				t.Errorf("passkey owner without a recent proof: status=%d want 403", got)
@@ -358,9 +369,9 @@ func TestRequireRecentMFA_ProofBelongsToTheLogin(t *testing.T) {
 	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
 	defer rdb.Close()
 	mfa := &mockMFAChecker{enabled: true, valid: true}
-	handler := RequireRecentMFA(mfa, rdb, 0)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	handler := RequireRecentMFA(mfa, rdb, everySession{}, 0)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
 	send := func(claims *auth.Claims, code string) int {
-		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req := browserRequest(context.Background())
 		if code != "" {
 			req.Header.Set("X-MFA-Code", code)
 		}
@@ -381,5 +392,68 @@ func TestRequireRecentMFA_ProofBelongsToTheLogin(t *testing.T) {
 		if code := send(other, ""); code != http.StatusForbidden {
 			t.Errorf("%s/%s: status=%d want 403", other.UserID, other.LoginID, code)
 		}
+	}
+}
+
+type sessionsFunc func(userID, loginID, hash string) (bool, error)
+
+func (f sessionsFunc) IsLive(_ context.Context, userID, loginID, hash string) (bool, error) {
+	return f(userID, loginID, hash)
+}
+
+// A proof and an access token are not enough: a sensitive action also needs the
+// refresh cookie of a session that is still alive.
+func TestStepUp_NeedsTheLiveSession(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	defer rdb.Close()
+	claims := &auth.Claims{UserID: "user1", LoginID: "login1"}
+	if err := MarkRecentMFA(context.Background(), rdb, claims, 0); err != nil {
+		t.Fatal(err)
+	}
+	live := sessionsFunc(func(userID, loginID, hash string) (bool, error) {
+		return userID == "user1" && loginID == "login1" && hash == auth.HashRefreshToken("rt"), nil
+	})
+	ended := sessionsFunc(func(string, string, string) (bool, error) { return false, nil })
+	broken := sessionsFunc(func(string, string, string) (bool, error) { return false, errors.New("database down") })
+	mfa := &mockMFAChecker{enabled: true, valid: true}
+
+	for name, tc := range map[string]struct {
+		sessions LiveSessions
+		cookie   string
+		want     int
+	}{
+		"live session":         {live, "rt", http.StatusOK},
+		"no refresh cookie":    {live, "", http.StatusUnauthorized},
+		"cookie of another":    {live, "other", http.StatusUnauthorized},
+		"session ended":        {ended, "rt", http.StatusUnauthorized},
+		"session not readable": {broken, "rt", http.StatusServiceUnavailable},
+		"no session store":     {nil, "rt", http.StatusServiceUnavailable},
+	} {
+		for kind, mw := range map[string]func(http.Handler) http.Handler{
+			"always":     RequireRecentMFA(mfa, rdb, tc.sessions, 0),
+			"if enabled": RequireRecentMFAIfEnabled(mfa, rdb, tc.sessions, 0),
+			"new proof":  RequireLiveSession(tc.sessions),
+		} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				req := httptest.NewRequest(http.MethodPost, "/", nil)
+				req.Header.Set("X-MFA-Code", "123456")
+				if tc.cookie != "" {
+					req.AddCookie(&http.Cookie{Name: "refresh_token", Value: tc.cookie})
+				}
+				called := false
+				rr := httptest.NewRecorder()
+				mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })).
+					ServeHTTP(rr, req.WithContext(context.WithValue(req.Context(), ClaimsKey, claims)))
+				if rr.Code != tc.want || called != (tc.want == http.StatusOK) {
+					t.Errorf("status=%d called=%v want %d", rr.Code, called, tc.want)
+				}
+			})
+		}
+	}
+
+	rr := httptest.NewRecorder()
+	RequireLiveSession(live)(http.NotFoundHandler()).ServeHTTP(rr, browserRequest(context.Background()))
+	if rr.Code != http.StatusUnauthorized {
+		t.Errorf("no access token: status=%d want 401", rr.Code)
 	}
 }

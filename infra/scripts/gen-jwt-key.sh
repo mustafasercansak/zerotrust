@@ -10,14 +10,12 @@ KEY_FILE="$SECRETS_DIR/jwt_primary.pem"
 
 if [ -f "$KEY_FILE" ]; then
   echo "Key already exists at $KEY_FILE — skipping generation."
+  bash "$(dirname "$0")/grant-key-access.sh" "$KEY_FILE"
   exit 0
 fi
 
 openssl genpkey -algorithm ed25519 -out "$KEY_FILE"
 
-# Compose mounts the key with its mode, and the backend does not run as root. The
-# directory keeps other users of this host away from it.
-chmod 700 "$SECRETS_DIR"
-chmod 644 "$KEY_FILE"
+bash "$(dirname "$0")/grant-key-access.sh" "$KEY_FILE"
 echo "JWT signing key written to $KEY_FILE"
 echo "Set JWT_PRIVATE_KEY_FILE=/run/secrets/jwt_primary in your environment."

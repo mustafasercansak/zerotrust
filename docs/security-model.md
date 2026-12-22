@@ -136,7 +136,7 @@ Sessions have two independent timeouts enforced at the refresh endpoint:
 Two values identify a sign-in; neither depends on a clock:
 
 - **Login ID** (`sessions.login_id`, token claim `sid`): random, made at the sign-in and kept by every refresh. It tells two sign-ins of the same user apart, for example for step-up proofs and for `prompt=login`.
-- **Generation** (`users.auth_generation`, copied to `sessions.auth_generation` and the token claim `gen`): goes up whenever the user is signed out everywhere (password change or reset, admin revoke-all, refresh-token reuse). Whatever carries an older generation is refused: access tokens at the next request, refresh tokens, logins that wait for their second factor, and OIDC grants. Creating or refreshing a session, setting up TOTP and registering a passkey check the generation in the transaction that writes, with the user row locked, so a password reset that runs at the same moment always wins.
+- **Generation** (`users.auth_generation`, copied to `sessions.auth_generation` and the token claim `gen`): goes up whenever the user is signed out everywhere (password change or reset, admin revoke-all, refresh-token reuse). Whatever carries an older generation is refused: access tokens at the next request, refresh tokens, logins that wait for their second factor, and OIDC grants. Creating or refreshing a session, setting up TOTP and registering a passkey check the generation in the transaction that writes, with the user row locked, so a password reset that runs at the same moment always wins. A login ends the sessions it replaces (same device, session cap) in that same transaction, so a login that is refused ends none.
 
 A refresh also keeps the time of the sign-in (`authenticated_at`). OIDC clients receive it as `auth_time`, and `max_age` is measured against it.
 
@@ -162,6 +162,8 @@ A Content-Security-Policy (`default-src 'self'; script-src 'self'; style-src 'se
 ### 10. Step-Up MFA
 
 Sensitive admin operations (role changes, session revocation, OIDC client management, settings changes, service account mutations, user creation) require re-verification of MFA within the last 10 minutes. Self-service MFA management (`/mfa/setup`, `/mfa/verify`, `/mfa/disable`) and passkey registration/deletion require the same recent proof for users who already have a second factor. A TOTP app and a passkey count equally, here and for approving an OIDC consent. This limits the blast radius of a hijacked admin session: even with a valid access token, the attacker cannot perform high-impact actions without the second factor.
+
+The proof only counts for a request from the browser session itself: the request must carry the refresh cookie of that login, and the session must still be active. An access token alone, or one whose session was revoked, is answered with `401 unauthorized` even while a proof exists. The endpoints that create a proof have the same condition.
 
 Step-up state is stored in Redis with a 10-minute TTL, bound to the login ID of the session. A refresh neither loses nor extends the proof, and it does not count for another session of the same user. A passkey confirmation belongs to the session it was started in and cannot be exchanged with a passkey login of the same user. The frontend prompts for a TOTP code (`POST /api/v1/mfa/step-up`) or a passkey (`POST /api/v1/webauthn/step-up/begin` and `/finish`) before retrying the protected action.
 

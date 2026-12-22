@@ -356,7 +356,7 @@ Called by the frontend after the user approves or denies the authorization reque
 
 **Response `200 OK`:** `{ "redirect_url": "https://…" }`
 
-**Error codes:** `invalid_authorization_request` (400, unknown, expired or already answered request, or it belongs to another user or an older sign-in), `mfa_unavailable` (503, the user's second factors could not be read), `unauthorized`, `invalid_token`, `user_inactive` (401), `ip_not_allowed`, `country_not_allowed`, `device_not_allowed` (403), `mfa_required` (403, the user has a second factor and no recent proof).
+**Error codes:** `invalid_authorization_request` (400, unknown, expired or already answered request, or it belongs to another user or an older sign-in), `mfa_unavailable` (503, the user's second factors could not be read), `unauthorized`, `invalid_token`, `user_inactive` (401), `ip_not_allowed`, `country_not_allowed`, `device_not_allowed` (403), `mfa_required` (403, the user has a second factor and no recent proof). A user with a second factor also needs the `refresh_token` cookie of an active session, otherwise the answer is `unauthorized` (401).
 
 ---
 
@@ -521,7 +521,7 @@ Disable TOTP. Requires a valid current TOTP code and step-up MFA for users who a
 
 ### `POST /api/v1/mfa/step-up`
 
-Re-verify MFA to unlock step-up protected routes (admin mutations, OIDC client management, etc.). Valid for 10 minutes and only for the session that sent it, also after a token refresh.
+Re-verify MFA to unlock step-up protected routes (admin mutations, OIDC client management, etc.). Valid for 10 minutes and only for the session that sent it, also after a token refresh. This endpoint, the passkey step-up and the protected routes need the `refresh_token` cookie of an active session; an access token alone is answered with `401 unauthorized`.
 
 **Request:** `{ "code": "123456" }`
 

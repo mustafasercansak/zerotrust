@@ -345,10 +345,11 @@ func run(ctx context.Context, cfg config) error {
 
 	// Sensitive actions accept either second factor, a TOTP app or a passkey.
 	stepUpFactors := authmw.StepUpFactors(mfaChecker, webauthnSvc)
-	stepUpMFA := authmw.RequireRecentMFA(stepUpFactors, rdb, stepUpMFAWindow)
+	stepUpMFA := authmw.RequireRecentMFA(stepUpFactors, rdb, sessionRepo, stepUpMFAWindow)
+	liveSession := authmw.RequireLiveSession(sessionRepo)
 	// Conditional variant for routes that must stay reachable during first-time
 	// MFA enrollment: enforces step-up only for users who already have MFA (#81).
-	stepUpMFAIfEnabled := authmw.RequireRecentMFAIfEnabled(stepUpFactors, rdb, stepUpMFAWindow)
+	stepUpMFAIfEnabled := authmw.RequireRecentMFAIfEnabled(stepUpFactors, rdb, sessionRepo, stepUpMFAWindow)
 	webauthnHandler.ConfigureNotifier(resilientMailer)
 	if mfaHandler != nil {
 		mfaHandler.ConfigureNotifier(resilientMailer)
@@ -361,7 +362,7 @@ func run(ctx context.Context, cfg config) error {
 	// detection) must also invalidate the user's OIDC refresh tokens (#82).
 	sessionRepo.SetOIDCRefreshRevoker(oidcRefreshStore)
 	oidcSvc := oidc.NewService(oidcRepo, oidcCodeStore, userSvc, ks, cfg.OIDCIssuerURL, oidcRefreshStore)
-	oidcHandler := oidc.NewHandler(oidcSvc, oidcRepo, userSvc, authSvc, ks, cfg.OIDCIssuerURL, cfg.PublicAppURL, auditRepo, stepUpFactors, rdb)
+	oidcHandler := oidc.NewHandler(oidcSvc, oidcRepo, userSvc, authSvc, ks, cfg.OIDCIssuerURL, cfg.PublicAppURL, auditRepo, stepUpFactors, sessionRepo, rdb)
 
 	authHandler := auth.NewHandler(authSvc, userSvc, auditRepo, cfg.CookiesSecure, cfg.RegistrationEnabled, prSvc, cfg.PublicAppURL, settingsCache)
 	sessionHandler := session.NewHandler(sessionRepo, sessionHub)
@@ -877,7 +878,7 @@ func run(ctx context.Context, cfg config) error {
 					r.With(stepUpMFAIfEnabled).Post("/mfa/setup", mfaHandler.Setup)
 					r.With(stepUpMFAIfEnabled).Post("/mfa/verify", mfaHandler.Verify)
 					r.With(stepUpMFAIfEnabled).Post("/mfa/disable", mfaHandler.Disable)
-					r.Post("/mfa/step-up", mfaHandler.StepUp)
+					r.With(liveSession).Post("/mfa/step-up", mfaHandler.StepUp)
 					r.With(stepUpMFA).Post("/mfa/recovery-codes", mfaHandler.RegenerateRecoveryCodes)
 				} else {
 					r.Get("/mfa/status", func(w http.ResponseWriter, r *http.Request) {
@@ -890,8 +891,8 @@ func run(ctx context.Context, cfg config) error {
 				// registration and deletion require step-up MFA when enabled (#81)
 				r.With(stepUpMFAIfEnabled).Post("/webauthn/register/begin", webauthnHandler.RegisterBegin)
 				r.With(stepUpMFAIfEnabled).Post("/webauthn/register/finish", webauthnHandler.RegisterFinish)
-				r.Post("/webauthn/step-up/begin", webauthnHandler.StepUpBegin)
-				r.Post("/webauthn/step-up/finish", webauthnHandler.StepUpFinish)
+				r.With(liveSession).Post("/webauthn/step-up/begin", webauthnHandler.StepUpBegin)
+				r.With(liveSession).Post("/webauthn/step-up/finish", webauthnHandler.StepUpFinish)
 				r.Get("/webauthn/credentials", webauthnHandler.List)
 				r.Patch("/webauthn/credentials/{id}", webauthnHandler.Rename)
 				r.With(stepUpMFAIfEnabled).Delete("/webauthn/credentials/{id}", webauthnHandler.Delete)

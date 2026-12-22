@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"sync"
 	"testing"
@@ -19,8 +21,10 @@ import (
 	"github.com/zerotrust/backend/internal/session"
 	"github.com/zerotrust/backend/internal/testdb"
 	"github.com/zerotrust/backend/internal/user"
+	"github.com/zerotrust/backend/internal/webauthn"
 	"github.com/zerotrust/backend/pkg/database"
 	"github.com/zerotrust/backend/pkg/mailer"
+	"github.com/zerotrust/backend/pkg/middleware"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -84,9 +88,17 @@ func (m *codeMailer) SendMFAEnrollmentCode(_ context.Context, _, code string) er
 	return nil
 }
 
-type raceSettings struct{ mfaRequired bool }
+type raceSettings struct {
+	mfaRequired bool
+	maxSessions int
+}
 
-func (raceSettings) GetInt(_ context.Context, _ string, def int) int          { return def }
+func (s raceSettings) GetInt(_ context.Context, key string, def int) int {
+	if key == "max_sessions_per_user" && s.maxSessions > 0 {
+		return s.maxSessions
+	}
+	return def
+}
 func (raceSettings) GetString(_ context.Context, _ string, def string) string { return def }
 func (s raceSettings) GetBool(_ context.Context, key string, def bool) bool {
 	return def || (key == "global_mfa_required" && s.mfaRequired)
@@ -97,6 +109,7 @@ type raceEnv struct {
 	ctx      context.Context
 	db       *pgxpool.Pool
 	ks       *auth.KeyStore
+	rdb      *redis.Client
 	svc      *auth.Service
 	users    *hookedUsers
 	mfa      *hookedMFA
@@ -107,6 +120,11 @@ type raceEnv struct {
 }
 
 func newRaceEnv(t *testing.T, mfaRequired bool) *raceEnv {
+	t.Helper()
+	return newRaceEnvWith(t, raceSettings{mfaRequired: mfaRequired})
+}
+
+func newRaceEnvWith(t *testing.T, settings raceSettings) *raceEnv {
 	t.Helper()
 	dsn := testdb.URL(t)
 	addr := os.Getenv("TEST_REDIS_ADDR")
@@ -133,13 +151,13 @@ func newRaceEnv(t *testing.T, mfaRequired bool) *raceEnv {
 	}
 
 	e := &raceEnv{
-		t: t, ctx: ctx, db: db, ks: ks, mail: &codeMailer{},
+		t: t, ctx: ctx, db: db, ks: ks, rdb: rdb, mail: &codeMailer{},
 		users:    &hookedUsers{Service: user.NewService(user.NewRepository(db))},
 		mfa:      &hookedMFA{Service: mfa.NewService(mfa.NewRepository(db), []byte("0123456789abcdef0123456789abcdef"), rdb)},
 		resets:   passwdreset.NewRepository(db),
 		sessions: session.NewRepository(db, session.NewEventHub()),
 	}
-	e.svc = auth.NewService(e.users, e.sessions, &integrationServiceAccountStore{}, rdb, ks, e.mfa, raceSettings{mfaRequired})
+	e.svc = auth.NewService(e.users, e.sessions, &integrationServiceAccountStore{}, rdb, ks, e.mfa, settings)
 	e.svc.ConfigureSecurityAnomalies(nil, e.mail)
 
 	hash, err := bcrypt.GenerateFromPassword([]byte(oldPassword), user.PasswordHashCost)
@@ -168,7 +186,11 @@ func (e *raceEnv) mustReset() {
 }
 
 func (e *raceEnv) login(password string) (*auth.LoginResult, error) {
-	return e.svc.Login(e.ctx, e.user.Email, password, "192.0.2.1:1", "ua", nil)
+	return e.loginFrom("ua", password)
+}
+
+func (e *raceEnv) loginFrom(userAgent, password string) (*auth.LoginResult, error) {
+	return e.svc.Login(e.ctx, e.user.Email, password, "192.0.2.1:1", userAgent, nil)
 }
 
 func (e *raceEnv) access(pair *auth.TokenPair) error {
@@ -204,6 +226,42 @@ func TestPasswordReset_DuringALogin(t *testing.T) {
 	}
 }
 
+// The old login hangs until the owner has reset the password and signed in again.
+// Its refusal may not end the new session, neither as one of the same device nor
+// as one too many.
+func TestPasswordReset_ARefusedLoginLeavesTheNewSessionAlone(t *testing.T) {
+	for name, tc := range map[string]struct {
+		settings  raceSettings
+		userAgent string
+	}{
+		"same device":           {raceSettings{}, "ua"},
+		"one session at a time": {raceSettings{maxSessions: 1}, "another browser"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newRaceEnvWith(t, tc.settings)
+			var owner *auth.TokenPair
+			e.users.beforeSession = func() {
+				e.mustReset()
+				res, err := e.loginFrom(tc.userAgent, newPassword)
+				if err != nil {
+					t.Errorf("login with the new password: %v", err)
+					return
+				}
+				owner = res.Pair
+			}
+			if res, err := e.login(oldPassword); !errors.Is(err, auth.ErrInvalidCredentials) {
+				t.Errorf("login with the old password: res=%+v err=%v want ErrInvalidCredentials", res, err)
+			}
+			if owner == nil {
+				t.Fatal("no new session")
+			}
+			if _, err := e.svc.RefreshTokens(e.ctx, owner.RefreshToken, "192.0.2.1:1", tc.userAgent, nil); err != nil {
+				t.Errorf("the owner's new session is gone: %v", err)
+			}
+		})
+	}
+}
+
 // Logins with the old password and the reset run at the same time, without any
 // agreed order. Whatever a login handed out must be worthless afterwards.
 func TestPasswordReset_ConcurrentLogins(t *testing.T) {
@@ -212,7 +270,13 @@ func TestPasswordReset_ConcurrentLogins(t *testing.T) {
 		t.Run(fmt.Sprint(round), func(t *testing.T) {
 			t.Parallel()
 			e := newRaceEnv(t, false)
-			pairs := make(chan *auth.TokenPair, logins)
+			// One login is finished before the reset, so that there is always a token.
+			first, err := e.login(oldPassword)
+			if err != nil {
+				t.Fatalf("first login: %v", err)
+			}
+			pairs := make(chan *auth.TokenPair, logins+1)
+			pairs <- first.Pair
 			var wg sync.WaitGroup
 			for i := 0; i < logins; i++ {
 				wg.Add(1)
@@ -284,6 +348,16 @@ func TestPasswordReset_DuringTheEnrolment(t *testing.T) {
 				}
 			}
 
+			// The setup of a refused login leaves no trace; a later point shows that a
+			// setup is visible here at all.
+			wantRows := 1
+			if point == "before the emailed code" || point == "during the setup" {
+				wantRows = 0
+			}
+			var rows int
+			if err := e.db.QueryRow(e.ctx, `SELECT count(*) FROM user_mfa WHERE user_id = $1`, e.user.ID).Scan(&rows); err != nil || rows != wantRows {
+				t.Errorf("stored setups=%d err=%v want %d", rows, err, wantRows)
+			}
 			if enabled, err := e.mfa.IsEnabled(e.ctx, e.user.ID); err != nil || enabled {
 				t.Errorf("the factor of the old login is active: enabled=%v err=%v", enabled, err)
 			}
@@ -295,24 +369,6 @@ func TestPasswordReset_DuringTheEnrolment(t *testing.T) {
 			}
 		})
 	}
-}
-
-// waitForLock returns once another connection of the test database waits for a
-// row lock.
-func waitForLock(t *testing.T, db *pgxpool.Pool) {
-	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
-		var waiting int
-		if err := db.QueryRow(context.Background(), `
-			SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'
-		`).Scan(&waiting); err != nil {
-			t.Fatalf("read activity: %v", err)
-		}
-		if waiting > 0 {
-			return
-		}
-	}
-	t.Fatal("nobody waits for a lock: the two transactions do not see each other")
 }
 
 // The reset has changed the user but not committed yet when the session is stored.
@@ -330,7 +386,7 @@ func TestCreate_WaitsForARunningSignOut(t *testing.T) {
 	go func() {
 		created <- e.sessions.Create(e.ctx, testLogin(e.user.ID, hashRefreshToken(uuid.NewString()), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour)))
 	}()
-	waitForLock(t, e.db)
+	testdb.WaitForLocks(t, e.db, 1)
 	if err := tx.Commit(e.ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -352,7 +408,7 @@ func TestRotateSession_SignOutDuringTheRotation(t *testing.T) {
 	revoked := make(chan error, 1)
 	err := e.sessions.RotateSession(e.ctx, oldHash, func(auth.StoredSession) (string, string, string, map[string]string, error) {
 		go func() { revoked <- e.sessions.RevokeAllForUser(e.ctx, e.user.ID) }()
-		waitForLock(t, e.db)
+		testdb.WaitForLocks(t, e.db, 1)
 		return newHash, "127.0.0.1", "ua", nil, nil
 	})
 	if err != nil {
@@ -372,3 +428,94 @@ func TestRotateSession_SignOutDuringTheRotation(t *testing.T) {
 		t.Errorf("refresh after the sign-out: err=%v want ErrSignedOut", err)
 	}
 }
+
+// A passkey registration that began before the reset is stored after it.
+func TestPasskeyInsert_WaitsForARunningSignOut(t *testing.T) {
+	e := newRaceEnv(t, false)
+	tx, err := e.db.Begin(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(e.ctx) //nolint:errcheck
+	if _, err := tx.Exec(e.ctx, `UPDATE users SET auth_generation = auth_generation + 1 WHERE id = $1`, e.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	passkeys := webauthn.NewRepository(e.db)
+	stored := make(chan error, 1)
+	go func() {
+		stored <- passkeys.Insert(e.ctx, e.user.ID, e.user.AuthGeneration, uuid.NewString(), []byte("{}"), 0, "old login")
+	}()
+	testdb.WaitForLocks(t, e.db, 1)
+	if err := tx.Commit(e.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-stored; !errors.Is(err, user.ErrSignedOut) {
+		t.Errorf("err=%v want ErrSignedOut", err)
+	}
+	if data, err := passkeys.ListData(e.ctx, e.user.ID); err != nil || len(data) != 0 {
+		t.Errorf("passkeys=%d err=%v want none", len(data), err)
+	}
+}
+
+// The step-up of a login counts for requests of its live session only.
+func TestStepUp_FollowsTheSession(t *testing.T) {
+	e := newRaceEnv(t, false)
+	const ip, ua = "192.0.2.1:1", "ua"
+	res, err := e.login(oldPassword)
+	if err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	claims, err := auth.ValidateAccessToken(e.ks, res.Pair.AccessToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := middleware.MarkRecentMFA(e.ctx, e.rdb, claims, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	guarded := middleware.Authenticate(e.ks, e.svc)(middleware.RequireRecentMFA(hasFactor{e.mfa}, e.rdb, e.sessions, time.Minute)(
+		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })))
+	check := func(name string, pair *auth.TokenPair, refreshToken string, want int) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.RemoteAddr = ip
+		req.Header.Set("Authorization", "Bearer "+pair.AccessToken)
+		if refreshToken != "" {
+			req.AddCookie(&http.Cookie{Name: "refresh_token", Value: refreshToken})
+		}
+		rr := httptest.NewRecorder()
+		guarded.ServeHTTP(rr, req)
+		if rr.Code != want {
+			t.Errorf("%s: status=%d body=%s want %d", name, rr.Code, rr.Body.String(), want)
+		}
+	}
+	first := res.Pair
+	check("own session", first, first.RefreshToken, http.StatusNoContent)
+	check("access token alone", first, "", http.StatusUnauthorized)
+
+	other, err := e.loginFrom("another browser", oldPassword)
+	if err != nil {
+		t.Fatalf("second login: %v", err)
+	}
+	check("cookie of another session", first, other.Pair.RefreshToken, http.StatusUnauthorized)
+
+	second, err := e.svc.RefreshTokens(e.ctx, first.RefreshToken, ip, ua, nil)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	check("after a refresh", second, second.RefreshToken, http.StatusNoContent)
+	check("sent just before the refresh", first, first.RefreshToken, http.StatusNoContent)
+	if _, err := e.db.Exec(e.ctx, `UPDATE sessions SET last_used_at = now() - interval '1 minute' WHERE refresh_token_hash = $1`, auth.HashRefreshToken(first.RefreshToken)); err != nil {
+		t.Fatal(err)
+	}
+	check("long after the refresh", second, first.RefreshToken, http.StatusUnauthorized)
+
+	if err := e.sessions.Revoke(e.ctx, auth.HashRefreshToken(second.RefreshToken)); err != nil {
+		t.Fatalf("revoke: %v", err)
+	}
+	check("after this session was revoked", second, second.RefreshToken, http.StatusUnauthorized)
+}
+
+// hasFactor makes the user one with a second factor.
+type hasFactor struct{ auth.MFAChecker }
+
+func (hasFactor) IsEnabled(context.Context, string) (bool, error) { return true, nil }

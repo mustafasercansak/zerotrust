@@ -4,7 +4,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -107,17 +111,56 @@ func TestDeployment_ProfilePicturesArePersistentAndWritable(t *testing.T) {
 	}
 }
 
-// The backend runs as an unprivileged user and gets the key with the mode it has on
-// the host. A key only its owner can read stops the start.
-func TestDeployment_ServiceUserCanReadTheSigningKey(t *testing.T) {
-	for path, key := range map[string]string{"../../../scripts/generate-secrets.sh": "$JWT_KEY_FILE", "../../../infra/scripts/gen-jwt-key.sh": "$KEY_FILE"} {
+// The backend runs as an unprivileged user and gets the key with the permissions it
+// has on the host. They name the ID of that user, which must not change.
+func TestDeployment_KeyAccessNamesTheServiceUser(t *testing.T) {
+	image := readDeploymentFile(t, "../../Dockerfile")
+	id := regexp.MustCompile(`adduser -S -u (\d+) -G app app`).FindStringSubmatch(image)
+	if id == nil || !strings.Contains(image, "addgroup -S -g "+id[1]+" app") {
+		t.Fatalf("backend/Dockerfile gives the service user no fixed ID: %v", id)
+	}
+	if !strings.Contains(readDeploymentFile(t, grantKeyAccess), "KEY_READER_ID:-"+id[1]+"}") {
+		t.Errorf("%s does not name the ID %s", grantKeyAccess, id[1])
+	}
+	for _, path := range []string{"../../../scripts/generate-secrets.sh", "../../../infra/scripts/gen-jwt-key.sh"} {
 		script := readDeploymentFile(t, path)
-		if !strings.Contains(script, `chmod 644 "`+key+`"`) {
-			t.Errorf("%s does not make the key readable for the service user", path)
+		if !strings.Contains(script, "grant-key-access.sh\"") || regexp.MustCompile(`chmod .*KEY_FILE`).MatchString(script) {
+			t.Errorf("%s does not leave the permissions of the key to grant-key-access.sh", path)
 		}
-		if !strings.Contains(script, `chmod 700 "$SECRETS_DIR"`) {
-			t.Errorf("%s does not close the directory of the key to other users", path)
+	}
+}
+
+const grantKeyAccess = "../../../infra/scripts/grant-key-access.sh"
+
+// Runs the script and reads the resulting access control list.
+func TestDeployment_KeyIsReadableForTheServiceUserOnly(t *testing.T) {
+	for _, tool := range []string{"bash", "setfacl", "getfacl"} {
+		if _, err := exec.LookPath(tool); err != nil || runtime.GOOS != "linux" {
+			t.Skipf("needs %s on Linux", tool)
 		}
+	}
+	dir := filepath.Join(t.TempDir(), "secrets")
+	key := filepath.Join(dir, "jwt_primary.pem")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(key, []byte("key"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for round := 0; round < 2; round++ { // a second run must not change anything
+		if out, err := exec.Command("bash", grantKeyAccess, key).CombinedOutput(); err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		acl, err := exec.Command("getfacl", "-cnp", key).Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := "user::rw-\nuser:10001:r--\ngroup::---\nmask::r--\nother::---"; strings.TrimSpace(string(acl)) != want {
+			t.Errorf("round %d: access control list\n%s\nwant\n%s", round, acl, want)
+		}
+	}
+	if info, err := os.Stat(dir); err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("directory: %v err=%v want 0700", info.Mode(), err)
 	}
 }
 
