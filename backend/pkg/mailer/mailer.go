@@ -15,6 +15,9 @@ import (
 // Mailer sends transactional emails.
 type Mailer interface {
 	SendPasswordReset(ctx context.Context, to, resetURL string) error
+	// SendMFAEnrollmentCode delivers the one-time code that lets a user without
+	// a second factor set one up during sign-in.
+	SendMFAEnrollmentCode(ctx context.Context, to, code string) error
 	SendSecurityAlert(ctx context.Context, to, alertType, ipAddress, location, details string) error
 }
 
@@ -26,6 +29,11 @@ type LogMailer struct{}
 
 func (LogMailer) SendPasswordReset(_ context.Context, to, _ string) error {
 	slog.Info("password reset requested (dev — not sent)", "to", to)
+	return nil
+}
+
+func (LogMailer) SendMFAEnrollmentCode(_ context.Context, to, _ string) error {
+	slog.Info("mfa enrollment code requested (dev — not sent)", "to", to)
 	return nil
 }
 
@@ -68,6 +76,24 @@ func (m *SMTPMailer) SendPasswordReset(_ context.Context, to, resetURL string) e
 		"From: " + m.from,
 		"To: " + to,
 		"Subject: " + subject,
+		"MIME-Version: 1.0",
+		"Content-Type: text/plain; charset=UTF-8",
+		"",
+		body,
+	}, "\r\n")
+
+	return m.send(to, msg)
+}
+
+func (m *SMTPMailer) SendMFAEnrollmentCode(_ context.Context, to, code string) error {
+	body := fmt.Sprintf("Your sign-in needs two-factor authentication, which is not set up on your account yet.\n\n"+
+		"Enter this code on the sign-in page to set it up. It works once and expires in 10 minutes.\n\n%s\n\n"+
+		"If you are not signing in right now, someone else knows your password: change it immediately and do not share this code.", code)
+
+	msg := strings.Join([]string{
+		"From: " + m.from,
+		"To: " + to,
+		"Subject: Your ZeroTrust two-factor setup code",
 		"MIME-Version: 1.0",
 		"Content-Type: text/plain; charset=UTF-8",
 		"",

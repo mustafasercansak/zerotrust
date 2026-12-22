@@ -6,8 +6,10 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
 )
 
@@ -18,6 +20,8 @@ type service interface {
 	ListCredentials(ctx context.Context, userID string) ([]CredentialMeta, error)
 	DeleteCredential(ctx context.Context, id, userID string) error
 	RenameCredential(ctx context.Context, id, userID, name string) error
+	BeginLogin(ctx context.Context, userID, name, displayName string) (json.RawMessage, error)
+	FinishLogin(ctx context.Context, userID, name, displayName string, responseBody []byte) error
 }
 
 type notifier interface {
@@ -25,8 +29,10 @@ type notifier interface {
 }
 
 type Handler struct {
-	svc   service
-	notif notifier
+	svc          service
+	notif        notifier
+	rdb          *redis.Client
+	stepUpWindow time.Duration
 }
 
 func NewHandler(svc service) *Handler {
@@ -35,6 +41,13 @@ func NewHandler(svc service) *Handler {
 
 func (h *Handler) ConfigureNotifier(n notifier) {
 	h.notif = n
+}
+
+// ConfigureStepUp enables confirming sensitive actions with a passkey. The proof
+// is stored in rdb and stays valid for window.
+func (h *Handler) ConfigureStepUp(rdb *redis.Client, window time.Duration) {
+	h.rdb = rdb
+	h.stepUpWindow = window
 }
 
 // clientIP returns the real client IP, which TrustedClientIP middleware has
@@ -102,6 +115,70 @@ func (h *Handler) RegisterFinish(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeError(w, http.StatusBadRequest, "invalid_credential")
 	}
+}
+
+// POST /api/v1/webauthn/step-up/begin — start confirming the signed-in user with
+// one of their passkeys before a sensitive action.
+func (h *Handler) StepUpBegin(w http.ResponseWriter, r *http.Request) {
+	claims := authmw.ClaimsFrom(r.Context())
+	if claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	options, err := h.svc.BeginLogin(r.Context(), claims.UserID, claims.Email, claims.Email)
+	switch {
+	case err == nil:
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(options)
+	case errors.Is(err, ErrNoCredentials):
+		writeError(w, http.StatusBadRequest, "no_passkey")
+	default:
+		writeError(w, http.StatusInternalServerError, "internal_error")
+	}
+}
+
+// POST /api/v1/webauthn/step-up/finish — verify the assertion and mark this
+// session as recently confirmed, exactly like POST /api/v1/mfa/step-up.
+// Body: {"credential":{...assertion response...},"reason":"..."}
+func (h *Handler) StepUpFinish(w http.ResponseWriter, r *http.Request) {
+	claims := authmw.ClaimsFrom(r.Context())
+	if claims == nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized")
+		return
+	}
+	if h.rdb == nil {
+		writeError(w, http.StatusServiceUnavailable, "mfa_unavailable")
+		return
+	}
+	var req struct {
+		Credential json.RawMessage `json:"credential"`
+		Reason     string          `json:"reason,omitempty"`
+	}
+	rt, cookieErr := r.Cookie("refresh_token")
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || len(req.Credential) == 0 || cookieErr != nil || rt.Value == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+
+	if err := h.svc.FinishLogin(r.Context(), claims.UserID, claims.Email, claims.Email, req.Credential); err != nil {
+		code := "invalid_credential"
+		if errors.Is(err, ErrSessionNotFound) {
+			code = "ceremony_expired"
+		}
+		writeError(w, http.StatusBadRequest, code)
+		return
+	}
+	if req.Reason != "" {
+		if extras := authmw.AuditExtrasFrom(r.Context()); extras != nil {
+			extras.Set("step_up_for", req.Reason)
+		}
+	}
+	if err := authmw.MarkRecentMFACookie(r.Context(), h.rdb, claims.UserID, rt.Value, h.stepUpWindow); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]bool{"ok": true})
 }
 
 // GET /api/v1/webauthn/credentials — list the user's registered passkeys.

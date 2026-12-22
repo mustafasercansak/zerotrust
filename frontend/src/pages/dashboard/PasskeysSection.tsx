@@ -2,6 +2,8 @@ import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { api, ApiError, type WebAuthnCredential } from "@/lib/api";
 import { performRegistration, isWebAuthnSupported } from "@/lib/webauthn";
+import { useStepUp } from "@/hooks/useStepUp";
+import { StepUpMfaDialog } from "@/components/StepUpMfaDialog";
 import { toast } from "sonner";
 import Paper from "@mui/material/Paper";
 import Box from "@mui/material/Box";
@@ -44,6 +46,7 @@ export default function PasskeysSection() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const supported = isWebAuthnSupported();
+  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpPasskey, handleStepUpClose } = useStepUp();
 
   async function refresh() {
     try {
@@ -71,11 +74,12 @@ export default function PasskeysSection() {
     if (name === null) return; // cancelled
     setBusy(true);
     try {
-      const options = await api.webauthnRegisterBegin();
+      const options = await runWithStepUp(() => api.webauthnRegisterBegin(), "passkey_add");
       const credential = await performRegistration(options);
       await api.webauthnRegisterFinish(name.trim() || defaultName, credential);
       await refresh();
     } catch (err: unknown) {
+      if (err instanceof ApiError && err.message === "mfa_required") return; // confirmation dismissed
       if (err instanceof ApiError && err.message === "credential_already_registered") {
         toast.error(t("passkeys.duplicateError"));
       } else if (err instanceof ApiError && err.message === "hardware_attestation_required") {
@@ -111,9 +115,10 @@ export default function PasskeysSection() {
   async function handleDelete(id: string) {
     setBusy(true);
     try {
-      await api.webauthnDeleteCredential(id);
+      await runWithStepUp(() => api.webauthnDeleteCredential(id), "passkey_remove");
       await refresh();
-    } catch {
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.message === "mfa_required") return; // confirmation dismissed
       toast.error(t("passkeys.removeError"));
     } finally {
       setBusy(false);
@@ -226,6 +231,14 @@ export default function PasskeysSection() {
           )}
         </>
       )}
+      <StepUpMfaDialog
+        open={stepUpOpen}
+        error={stepUpError}
+        loading={stepUpSubmitting}
+        onSubmit={handleStepUpSubmit}
+        onPasskey={handleStepUpPasskey}
+        onClose={handleStepUpClose}
+      />
     </Paper>
   );
 }

@@ -313,9 +313,15 @@ async function rawRequest(path: string, init?: RequestInit, retry = true): Promi
 
 export const api = {
   login: async (email: string, password: string) =>
-    request<{ ok?: boolean; mfa_required?: boolean; mfa_token?: string; totp_enabled?: boolean; webauthn_enabled?: boolean; mfa_setup_secret?: string; mfa_setup_url?: string; mfa_recovery_codes?: string[] }>("/api/v1/auth/login", {
+    request<{ ok?: boolean; mfa_required?: boolean; mfa_token?: string; totp_enabled?: boolean; webauthn_enabled?: boolean; mfa_enrollment_required?: boolean }>("/api/v1/auth/login", {
       method: "POST",
       body: JSON.stringify({ email, password, client_info: await getClientInfo() }),
+    }),
+  // First-time MFA setup during sign-in: the emailed code buys the TOTP secret.
+  mfaEnroll: (mfaToken: string, emailCode: string) =>
+    request<{ mfa_setup_secret: string; mfa_setup_url: string; mfa_recovery_codes: string[] }>("/api/v1/auth/mfa/enroll", {
+      method: "POST",
+      body: JSON.stringify({ mfa_token: mfaToken, email_code: emailCode }),
     }),
   mfaChallenge: (mfaToken: string, totpCode: string) =>
     request<{ ok: boolean }>("/api/v1/auth/mfa/challenge", {
@@ -470,6 +476,16 @@ export const api = {
     request<{ ok: boolean }>("/api/v1/mfa/step-up", {
       method: "POST",
       body: JSON.stringify({ code, ...(reason ? { reason } : {}) }),
+    }),
+
+  // Passkey alternative to mfaStepUp.
+  webauthnStepUpBegin: () =>
+    request<CredentialRequestOptionsJSON>("/api/v1/webauthn/step-up/begin", { method: "POST" }),
+
+  webauthnStepUpFinish: (credential: unknown, reason?: string) =>
+    request<{ ok: boolean }>("/api/v1/webauthn/step-up/finish", {
+      method: "POST",
+      body: JSON.stringify({ credential, ...(reason ? { reason } : {}) }),
     }),
 
   mfaRegenerateRecoveryCodes: () =>

@@ -16,6 +16,14 @@ type mockBaseMailer struct {
 	resetCount   int
 	resetFail    bool
 	resetFailMax int
+	enrollCodes  []string
+}
+
+func (m *mockBaseMailer) SendMFAEnrollmentCode(_ context.Context, _, code string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.enrollCodes = append(m.enrollCodes, code)
+	return nil
 }
 
 func (m *mockBaseMailer) SendPasswordReset(ctx context.Context, to, resetURL string) error {
@@ -252,4 +260,23 @@ func TestResilientMailer_EdgeCases(t *testing.T) {
 
 	// Clean up / stop rm3 context to exit any spawned fallback goroutines
 	rm3.Stop()
+}
+
+func TestResilientMailer_DeliversMFAEnrollmentCode(t *testing.T) {
+	base := &mockBaseMailer{}
+	rm := NewResilientMailer(base, 1, nil)
+	if err := rm.SendMFAEnrollmentCode(context.Background(), "user@example.com", "123456"); err != nil {
+		t.Fatalf("queue: %v", err)
+	}
+	if err := rm.SendMFAEnrollmentCode(context.Background(), "user@example.com", "654321"); err == nil {
+		t.Error("a full queue must be reported, otherwise the user waits for a mail that never comes")
+	}
+	job := <-rm.jobs
+	if job.kind() != "mfa_enrollment_code" {
+		t.Errorf("kind=%q", job.kind())
+	}
+	rm.processJob(job)
+	if len(base.enrollCodes) != 1 || base.enrollCodes[0] != "123456" {
+		t.Errorf("delivered codes=%v", base.enrollCodes)
+	}
 }

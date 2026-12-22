@@ -130,7 +130,7 @@ export default function ServiceAccountsPage() {
   const me = useMeContext();
   const isAdmin = me?.roles.includes("admin") ?? false;
 
-  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpClose } = useStepUp();
+  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpPasskey, handleStepUpClose } = useStepUp();
 
   const [showCreate, setShowCreate] = useState(false);
   const [newSecret, setNewSecret] = useState<ServiceAccountCreated | null>(null);
@@ -608,6 +608,7 @@ export default function ServiceAccountsPage() {
         error={stepUpError}
         loading={stepUpSubmitting}
         onSubmit={handleStepUpSubmit}
+        onPasskey={handleStepUpPasskey}
         onClose={handleStepUpClose}
       />
     </>

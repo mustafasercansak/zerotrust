@@ -27,7 +27,7 @@ All values are stored as text strings. The type column below indicates how the v
 |---|---|---|---|
 | `password_complexity` | string | `low` | Password complexity requirement. Accepted values: `low` (any password), `medium` (8+ chars, mixed case), `high` (12+ chars, mixed case, digit, symbol). Enforced on registration, password change, and password reset. |
 | `max_login_attempts` | integer | `5` | Number of failed attempts before the first progressive lockout (1 minute). Subsequent failures escalate to 5 and then 30 minutes. |
-| `global_mfa_required` | boolean | `false` | When `true`, every user must complete MFA on login regardless of whether risk-based auth is enabled. Users without MFA enrolled will be prompted to set it up before they can proceed. |
+| `global_mfa_required` | boolean | `false` | When `true`, every user must complete MFA on login regardless of whether risk-based auth is enabled. Users without a second factor receive a code by email and set up TOTP with it before they can proceed, so email delivery must work. |
 
 ---
 
@@ -36,7 +36,7 @@ All values are stored as text strings. The type column below indicates how the v
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `risk_based_auth_enabled` | boolean | `false` | Master switch for adaptive authentication. When `false`, risk scores are computed and logged but no enforcement action is taken. |
-| `risk_threshold_mfa` | integer | `40` | If the risk score meets or exceeds this value and the user has MFA enrolled, MFA is required for this login session regardless of `global_mfa_required`. |
+| `risk_threshold_mfa` | integer | `40` | If the risk score meets or exceeds this value MFA is required for this login session regardless of `global_mfa_required`; users without a second factor set one up as described there. |
 | `risk_threshold_block` | integer | `80` | If the risk score meets or exceeds this value, the login is blocked outright (`high_risk_blocked`). |
 | `risk_score_impossible_travel` | integer | `80` | Score added when impossible travel is detected. |
 | `risk_score_new_device` | integer | `30` | Score added when the login comes from a previously unseen device fingerprint. |

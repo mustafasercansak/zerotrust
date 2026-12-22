@@ -400,4 +400,37 @@ describe("PasskeysSection", () => {
       expect(screen.getByText("YubiKey 5 Series")).toBeDefined();
     });
   });
+
+  // ── Confirmation before a change ─────────────────────────────────────────────
+
+  it("asks for confirmation before removing a passkey and then removes it", async () => {
+    vi.mocked(isWebAuthnSupported).mockReturnValue(true);
+    listSpy.mockResolvedValue({ credentials: [{ id: "c1", name: "Key", sign_count: 0, created_at: "2026-01-01T00:00:00Z", last_used_at: null }] });
+    const remove = vi.spyOn(api, "webauthnDeleteCredential")
+      .mockRejectedValueOnce(new ApiError("mfa_required", undefined, 403))
+      .mockResolvedValueOnce(undefined);
+    const stepUp = vi.spyOn(api, "mfaStepUp").mockResolvedValue({ ok: true });
+
+    render(<PasskeysSection />);
+    fireEvent.click(await screen.findByRole("button", { name: "passkeys.remove" }));
+    fireEvent.change(await screen.findByLabelText("stepUpMfa.codeLabel"), { target: { value: "123456" } });
+    fireEvent.click(screen.getByText("stepUpMfa.verify"));
+
+    await waitFor(() => expect(remove).toHaveBeenCalledTimes(2));
+    expect(stepUp).toHaveBeenCalledWith("123456", "passkey_remove");
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  it("stays quiet when the confirmation is dismissed", async () => {
+    vi.mocked(isWebAuthnSupported).mockReturnValue(true);
+    vi.spyOn(window, "prompt").mockReturnValue("Key");
+    vi.spyOn(api, "webauthnRegisterBegin").mockRejectedValue(new ApiError("mfa_required", undefined, 403));
+
+    render(<PasskeysSection />);
+    fireEvent.click(await screen.findByText("passkeys.add"));
+    fireEvent.click(await screen.findByText("cancel"));
+
+    await waitFor(() => expect((screen.getByText("passkeys.add").closest("button") as HTMLButtonElement).disabled).toBe(false));
+    expect(toast.error).not.toHaveBeenCalled();
+  });
 });

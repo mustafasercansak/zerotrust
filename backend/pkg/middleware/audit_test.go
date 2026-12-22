@@ -82,6 +82,7 @@ func TestAuditLogRecordsCriticalRouteActions(t *testing.T) {
 		{name: "mfa verify", method: http.MethodPost, path: "/api/v1/mfa/verify", action: "mfa.verify"},
 		{name: "mfa disable", method: http.MethodPost, path: "/api/v1/mfa/disable", action: "mfa.disable"},
 		{name: "mfa step up", method: http.MethodPost, path: "/api/v1/mfa/step-up", action: "mfa.step_up"},
+		{name: "passkey step up", method: http.MethodPost, path: "/api/v1/webauthn/step-up/finish", action: "mfa.step_up"},
 	}
 
 	for _, tt := range tests {

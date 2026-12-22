@@ -41,7 +41,7 @@ export default function OidcClientsSection() {
   const localeText = muiLocale.components.MuiDataGrid.defaultProps.localeText;
   const [clients, setClients] = useState<OidcClient[]>([]);
   const [loading, setLoading] = useState(true);
-  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpClose } = useStepUp();
+  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpPasskey, handleStepUpClose } = useStepUp();
 
   // Dialog State
   const [openCreate, setOpenCreate] = useState(false);
@@ -532,6 +532,7 @@ export default function OidcClientsSection() {
         error={stepUpError}
         loading={stepUpSubmitting}
         onSubmit={handleStepUpSubmit}
+        onPasskey={handleStepUpPasskey}
         onClose={handleStepUpClose}
       />
     </Box>

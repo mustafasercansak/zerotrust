@@ -28,9 +28,10 @@ type auditLogger interface {
 }
 
 type authService interface {
-	ClientCredentials(ctx context.Context, clientID, secret string, dpopJKT string) (*ServiceTokenResponse, error)
+	ClientCredentials(ctx context.Context, clientID, secret, dpopJKT, ip string) (*ServiceTokenResponse, error)
 	Login(ctx context.Context, email, password, ip, ua string, deviceInfo map[string]string) (*LoginResult, error)
 	MFAChallenge(ctx context.Context, pendingToken, totpCode string) (*TokenPair, error)
+	MFAEnroll(ctx context.Context, pendingToken, emailCode string) (*MFAEnrollment, error)
 	RefreshTokens(ctx context.Context, refreshToken, ip, ua string, deviceInfo map[string]string) (*TokenPair, error)
 	Logout(ctx context.Context, refreshToken, accessToken string) error
 	ConsumeDPoPProof(ctx context.Context, jti string) error
@@ -104,16 +105,20 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		dpopJKT = jkt
 	}
 
-	resp, err := h.authSvc.ClientCredentials(r.Context(), req.ClientID, req.ClientSecret, dpopJKT)
+	resp, err := h.authSvc.ClientCredentials(r.Context(), req.ClientID, req.ClientSecret, dpopJKT, r.RemoteAddr)
 	if err != nil {
+		status, code := http.StatusUnauthorized, "invalid_client"
+		if errors.Is(err, ErrIPNotAllowed) || errors.Is(err, ErrCountryNotAllowed) {
+			status, code = http.StatusForbidden, err.Error()
+		}
 		h.logAudit(r.Context(), audit.Entry{
 			Action:    "auth.client_credentials_failed",
 			Resource:  "/api/v1/auth/token",
 			IPAddress: r.RemoteAddr,
 			UserAgent: r.Header.Get("User-Agent"),
-			Metadata:  serviceTokenMetadata(req.ClientID, "invalid_client", http.StatusUnauthorized),
+			Metadata:  serviceTokenMetadata(req.ClientID, code, status),
 		}, true)
-		writeError(w, http.StatusUnauthorized, "invalid_client")
+		writeError(w, status, code)
 		return
 	}
 
@@ -165,12 +170,7 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 				UserAgent: r.Header.Get("User-Agent"),
 				Metadata:  authMetadata(req.Email, "account_locked", http.StatusTooManyRequests, clientInfo),
 			}, true)
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusTooManyRequests)
-			json.NewEncoder(w).Encode(map[string]any{
-				"error":       "account_locked",
-				"retry_after": int(lockedErr.RetryAfter.Seconds()),
-			})
+			writeAccountLocked(w, lockedErr)
 		case errors.Is(err, ErrIPNotAllowed):
 			h.logAudit(r.Context(), audit.Entry{
 				Action:    "auth.login_blocked",
@@ -223,6 +223,15 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 				Metadata:  authMetadata(req.Email, err.Error(), http.StatusUnauthorized, clientInfo),
 			}, true)
 			writeError(w, http.StatusUnauthorized, err.Error())
+		case errors.Is(err, ErrMFAEnrollmentUnavailable):
+			h.logAudit(r.Context(), audit.Entry{
+				Action:    "auth.login_failed",
+				Resource:  "/api/v1/auth/login",
+				IPAddress: r.RemoteAddr,
+				UserAgent: r.Header.Get("User-Agent"),
+				Metadata:  authMetadata(req.Email, err.Error(), http.StatusServiceUnavailable, clientInfo),
+			}, true)
+			writeError(w, http.StatusServiceUnavailable, err.Error())
 		default:
 			writeError(w, http.StatusInternalServerError, "internal_error")
 		}
@@ -263,10 +272,8 @@ func (h *Handler) Login(w http.ResponseWriter, r *http.Request) {
 			"totp_enabled":     result.TOTPEnabled,
 			"webauthn_enabled": result.WebAuthnEnabled,
 		}
-		if result.MFASetupSecret != "" {
-			resp["mfa_setup_secret"] = result.MFASetupSecret
-			resp["mfa_setup_url"] = result.MFASetupURL
-			resp["mfa_recovery_codes"] = result.MFARecoveryCodes
+		if result.MFAEnrollmentRequired {
+			resp["mfa_enrollment_required"] = true
 		}
 		json.NewEncoder(w).Encode(resp)
 		return
@@ -311,6 +318,56 @@ func statusMetadata(reason string, status int) map[string]any {
 	return metadata
 }
 
+// POST /api/v1/auth/mfa/enroll — exchange the emailed code for a new TOTP secret
+// after Login returned mfa_enrollment_required
+func (h *Handler) MFAEnroll(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		MFAToken  string `json:"mfa_token"`
+		EmailCode string `json:"email_code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.MFAToken == "" || req.EmailCode == "" {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+
+	entry := audit.Entry{
+		Action:    "auth.mfa_enroll_started",
+		Resource:  "/api/v1/auth/mfa/enroll",
+		IPAddress: r.RemoteAddr,
+		UserAgent: r.Header.Get("User-Agent"),
+	}
+	enrollment, err := h.authSvc.MFAEnroll(r.Context(), req.MFAToken, req.EmailCode)
+	if err != nil {
+		var lockedErr *AccountLockedError
+		status, code := http.StatusInternalServerError, "internal_error"
+		switch {
+		case errors.As(err, &lockedErr):
+			status, code = http.StatusTooManyRequests, "account_locked"
+		case errors.Is(err, ErrInvalidCredentials):
+			status, code = http.StatusUnauthorized, "invalid_credentials"
+		}
+		entry.Action = "auth.mfa_enroll_failed"
+		entry.Metadata = statusMetadata(code, status)
+		h.logAudit(r.Context(), entry, true)
+		if lockedErr != nil {
+			writeAccountLocked(w, lockedErr)
+			return
+		}
+		writeError(w, status, code)
+		return
+	}
+	entry.Metadata = statusMetadata("", http.StatusOK)
+	h.logAudit(r.Context(), entry, true)
+
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	json.NewEncoder(w).Encode(map[string]any{
+		"mfa_setup_secret":   enrollment.Secret,
+		"mfa_setup_url":      enrollment.URL,
+		"mfa_recovery_codes": enrollment.RecoveryCodes,
+	})
+}
+
 // POST /api/v1/auth/mfa/challenge — second factor after Login returned mfa_required
 func (h *Handler) MFAChallenge(w http.ResponseWriter, r *http.Request) {
 	var req struct {
@@ -328,13 +385,23 @@ func (h *Handler) MFAChallenge(w http.ResponseWriter, r *http.Request) {
 
 	pair, err := h.authSvc.MFAChallenge(r.Context(), req.MFAToken, req.TOTPCode)
 	if err != nil {
+		var lockedErr *AccountLockedError
+		locked := errors.As(err, &lockedErr)
+		meta := statusMetadata("invalid_credentials", http.StatusUnauthorized)
+		if locked {
+			meta = statusMetadata("account_locked", http.StatusTooManyRequests)
+		}
 		h.logAudit(r.Context(), audit.Entry{
 			Action:    "auth.mfa_challenge_failed",
 			Resource:  "/api/v1/auth/mfa/challenge",
 			IPAddress: r.RemoteAddr,
 			UserAgent: r.Header.Get("User-Agent"),
-			Metadata:  statusMetadata("invalid_credentials", http.StatusUnauthorized),
+			Metadata:  meta,
 		}, true)
+		if locked {
+			writeAccountLocked(w, lockedErr)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "invalid_credentials")
 		return
 	}
@@ -847,6 +914,15 @@ func writeError(w http.ResponseWriter, status int, code string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	json.NewEncoder(w).Encode(map[string]string{"error": code})
+}
+
+func writeAccountLocked(w http.ResponseWriter, locked *AccountLockedError) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	json.NewEncoder(w).Encode(map[string]any{
+		"error":       "account_locked",
+		"retry_after": int(locked.RetryAfter.Seconds()),
+	})
 }
 
 func parseXClientInfo(r *http.Request) map[string]string {

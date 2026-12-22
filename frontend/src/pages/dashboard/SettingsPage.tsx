@@ -72,7 +72,7 @@ export default function SettingsPage() {
   const me = useMeContext();
   const isAdmin = me?.roles.includes("admin") ?? false;
 
-  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpClose } = useStepUp();
+  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpPasskey, handleStepUpClose } = useStepUp();
 
   const [activeTab, setActiveTab] = useState(0);
 
@@ -1139,6 +1139,7 @@ export default function SettingsPage() {
         error={stepUpError}
         loading={stepUpSubmitting}
         onSubmit={handleStepUpSubmit}
+        onPasskey={handleStepUpPasskey}
         onClose={handleStepUpClose}
       />
     </DashboardPage>

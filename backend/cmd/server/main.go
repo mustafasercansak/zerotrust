@@ -294,10 +294,6 @@ func run(ctx context.Context, cfg config) error {
 	if mfaSvc != nil {
 		mfaChecker = mfaSvc
 	}
-	stepUpMFA := authmw.RequireRecentMFA(mfaChecker, rdb, stepUpMFAWindow)
-	// Conditional variant for routes that must stay reachable during first-time
-	// MFA enrollment: enforces step-up only for users who already have MFA (#81).
-	stepUpMFAIfEnabled := authmw.RequireRecentMFAIfEnabled(mfaChecker, rdb, stepUpMFAWindow)
 	authSvc := auth.NewService(userSvc, sessionRepo, &saStoreAdapter{saSvc}, rdb, ks, mfaChecker, settingsCache)
 	geoipSvc := geoip.NewService(cfg.GeoIPDBPath)
 	sessionRepo.SetGeoIP(geoipSvc)
@@ -325,6 +321,14 @@ func run(ctx context.Context, cfg config) error {
 	}
 	authSvc.ConfigureWebAuthn(webauthnSvc)
 	webauthnHandler := webauthn.NewHandler(webauthnSvc)
+	webauthnHandler.ConfigureStepUp(rdb, stepUpMFAWindow)
+
+	// Sensitive actions accept either second factor, a TOTP app or a passkey.
+	stepUpFactors := authmw.StepUpFactors(mfaChecker, webauthnSvc)
+	stepUpMFA := authmw.RequireRecentMFA(stepUpFactors, rdb, stepUpMFAWindow)
+	// Conditional variant for routes that must stay reachable during first-time
+	// MFA enrollment: enforces step-up only for users who already have MFA (#81).
+	stepUpMFAIfEnabled := authmw.RequireRecentMFAIfEnabled(stepUpFactors, rdb, stepUpMFAWindow)
 	webauthnHandler.ConfigureNotifier(resilientMailer)
 	if mfaHandler != nil {
 		mfaHandler.ConfigureNotifier(resilientMailer)
@@ -337,7 +341,7 @@ func run(ctx context.Context, cfg config) error {
 	// detection) must also invalidate the user's OIDC refresh tokens (#82).
 	sessionRepo.SetOIDCRefreshRevoker(oidcRefreshStore)
 	oidcSvc := oidc.NewService(oidcRepo, oidcCodeStore, userSvc, ks, cfg.OIDCIssuerURL, oidcRefreshStore)
-	oidcHandler := oidc.NewHandler(oidcSvc, oidcRepo, userSvc, authSvc, ks, cfg.OIDCIssuerURL, cfg.PublicAppURL, auditRepo, mfaSvc, rdb)
+	oidcHandler := oidc.NewHandler(oidcSvc, oidcRepo, userSvc, authSvc, ks, cfg.OIDCIssuerURL, cfg.PublicAppURL, auditRepo, stepUpFactors, rdb)
 
 	authHandler := auth.NewHandler(authSvc, userSvc, auditRepo, cfg.CookiesSecure, cfg.RegistrationEnabled, prSvc, cfg.PublicAppURL, settingsCache)
 	sessionHandler := session.NewHandler(sessionRepo, sessionHub)
@@ -445,6 +449,7 @@ func run(ctx context.Context, cfg config) error {
 
 		publicAudit := authmw.AuditLog(auditRepo)
 		r.With(publicAudit, loginRL.Middleware()).Post("/auth/login", authHandler.Login)
+		r.With(publicAudit, loginRL.Middleware()).Post("/auth/mfa/enroll", authHandler.MFAEnroll)
 		r.With(publicAudit, loginRL.Middleware()).Post("/auth/mfa/challenge", authHandler.MFAChallenge)
 		r.With(publicAudit, loginRL.Middleware()).Post("/auth/webauthn/login/begin", authHandler.WebAuthnLoginBegin)
 		r.With(publicAudit, loginRL.Middleware()).Post("/auth/webauthn/login/finish", authHandler.WebAuthnLoginFinish)
@@ -859,6 +864,8 @@ func run(ctx context.Context, cfg config) error {
 				// registration and deletion require step-up MFA when enabled (#81)
 				r.With(stepUpMFAIfEnabled).Post("/webauthn/register/begin", webauthnHandler.RegisterBegin)
 				r.With(stepUpMFAIfEnabled).Post("/webauthn/register/finish", webauthnHandler.RegisterFinish)
+				r.Post("/webauthn/step-up/begin", webauthnHandler.StepUpBegin)
+				r.Post("/webauthn/step-up/finish", webauthnHandler.StepUpFinish)
 				r.Get("/webauthn/credentials", webauthnHandler.List)
 				r.Patch("/webauthn/credentials/{id}", webauthnHandler.Rename)
 				r.With(stepUpMFAIfEnabled).Delete("/webauthn/credentials/{id}", webauthnHandler.Delete)

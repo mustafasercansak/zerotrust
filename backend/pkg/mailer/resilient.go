@@ -15,6 +15,7 @@ type AlertJob struct {
 	Location   string
 	Details    string
 	ResetURL   string // non-empty marks a password-reset job instead of a security alert
+	EnrollCode string // non-empty marks an MFA enrollment code; never logged
 	Attempt    int
 	MaxRetries int
 	BaseDelay  time.Duration
@@ -24,6 +25,9 @@ type AlertJob struct {
 func (j AlertJob) kind() string {
 	if j.ResetURL != "" {
 		return "password_reset"
+	}
+	if j.EnrollCode != "" {
+		return "mfa_enrollment_code"
 	}
 	return j.AlertType
 }
@@ -88,6 +92,21 @@ func (rm *ResilientMailer) SendPasswordReset(_ context.Context, to, resetURL str
 	}
 }
 
+// SendMFAEnrollmentCode queues the one-time code on the same worker pool.
+func (rm *ResilientMailer) SendMFAEnrollmentCode(_ context.Context, to, code string) error {
+	baseDelay := rm.BaseDelay
+	if baseDelay == 0 {
+		baseDelay = 1 * time.Second
+	}
+	select {
+	case rm.jobs <- AlertJob{To: to, EnrollCode: code, MaxRetries: 5, BaseDelay: baseDelay}:
+		return nil
+	default:
+		slog.Error("mail queue is full, mfa enrollment code dropped", "to", to)
+		return fmt.Errorf("mailer queue is full")
+	}
+}
+
 func (rm *ResilientMailer) SendSecurityAlert(ctx context.Context, to, alertType, ipAddress, location, details string) error {
 	baseDelay := rm.BaseDelay
 	if baseDelay == 0 {
@@ -133,9 +152,12 @@ func (rm *ResilientMailer) processJob(job AlertJob) {
 	defer cancel()
 
 	var err error
-	if job.ResetURL != "" {
+	switch {
+	case job.ResetURL != "":
 		err = rm.underlying.SendPasswordReset(ctx, job.To, job.ResetURL)
-	} else {
+	case job.EnrollCode != "":
+		err = rm.underlying.SendMFAEnrollmentCode(ctx, job.To, job.EnrollCode)
+	default:
 		err = rm.underlying.SendSecurityAlert(ctx, job.To, job.AlertType, job.IPAddress, job.Location, job.Details)
 	}
 	if err == nil {

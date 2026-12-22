@@ -30,7 +30,7 @@ export default function MfaPage() {
   const { t } = useTranslation("mfa");
   const { t: tCommon } = useTranslation("common");
 
-  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpClose } = useStepUp();
+  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpPasskey, handleStepUpClose } = useStepUp();
   const [newRecoveryCodes, setNewRecoveryCodes] = useState<string[] | null>(null);
   const [showRecoveryDialog, setShowRecoveryDialog] = useState(false);
 
@@ -419,6 +419,7 @@ export default function MfaPage() {
         error={stepUpError}
         loading={stepUpSubmitting}
         onSubmit={handleStepUpSubmit}
+        onPasskey={handleStepUpPasskey}
         onClose={handleStepUpClose}
       />
     </DashboardPage>

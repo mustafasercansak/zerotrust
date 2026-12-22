@@ -704,7 +704,7 @@ func TestHandler_AuditLogging_Introspect(t *testing.T) {
 	authSvc := auth.NewService(userSvc, &mockSessionRepo{}, &testServiceAccountStore{}, rdb, ks, nil, nil)
 	clientRepo := NewClientRepository(pool)
 	al := &mockAuditLogger{}
-	h := &Handler{ks: ks, authSvc: authSvc, clientRepo: clientRepo, auditRepo: al}
+	h := &Handler{ks: ks, authSvc: authSvc, userSvc: userSvc, clientRepo: clientRepo, auditRepo: al}
 
 	tokenPair, _ := auth.GenerateTokenPair(ks, u.ID, u.Email, u.Locale, nil, nil, time.Hour)
 
@@ -1122,7 +1122,7 @@ func TestHandler_Introspect_Integration(t *testing.T) {
 	ks, _ := auth.LoadOrGenerateKeyStore("", "", auth.AlgEdDSA)
 	authSvc := auth.NewService(userSvc, &mockSessionRepo{}, &testServiceAccountStore{}, rdb, ks, nil, nil)
 	clientRepo := NewClientRepository(pool)
-	h := &Handler{ks: ks, authSvc: authSvc, clientRepo: clientRepo}
+	h := &Handler{ks: ks, authSvc: authSvc, userSvc: userSvc, clientRepo: clientRepo}
 
 	// Introspection requires a token whose audience is the calling client
 	// (#101), so mint an OIDC-style access token addressed to intro-client.

@@ -41,6 +41,8 @@ type OIDCRefreshSession struct {
 // Besides the token key itself (oauth2:refresh:<hash>) the store maintains:
 //   - a per-user index (oauth2:refresh:user:<uid>) so RevokeAllForUser can
 //     invalidate every OIDC refresh token a user holds (#82);
+//   - the time of the last RevokeAllForUser (oauth2:revoked_at:<uid>), so access
+//     tokens and authorization codes issued before it are refused as well;
 //   - a per-family index (oauth2:refresh:family:<fid>) plus a tombstone for
 //     consumed tokens (oauth2:refresh:used:<hash>) for RFC 6819 §5.2.2.3
 //     reuse detection (#85).
@@ -189,6 +191,11 @@ func (s *RefreshTokenStore) Delete(ctx context.Context, token string) error {
 // Called whenever all of a user's sessions are revoked (password change,
 // admin revoke-all, token-reuse response) so OIDC grants die with them (#82).
 func (s *RefreshTokenStore) RevokeAllForUser(ctx context.Context, userID string) error {
+	// Older access tokens and codes have expired on their own by the time the
+	// marker does.
+	if err := s.rdb.Set(ctx, s.revokedAtKey(userID), time.Now().Unix(), accessTokenTTL+time.Minute).Err(); err != nil {
+		return err
+	}
 	ukey := s.userKey(userID)
 	hashes, err := s.rdb.SMembers(ctx, ukey).Result()
 	if err != nil {
@@ -205,6 +212,14 @@ func (s *RefreshTokenStore) RevokeAllForUser(ctx context.Context, userID string)
 	return s.rdb.Del(ctx, ukey).Err()
 }
 
+// RevokedSince reports whether everything the user held was revoked at or after
+// issuedAt. JWT times have whole seconds, so the same second counts as revoked.
+// Redis errors fail open, like the access-token blocklist does.
+func (s *RefreshTokenStore) RevokedSince(ctx context.Context, userID string, issuedAt time.Time) bool {
+	revokedAt, err := s.rdb.Get(ctx, s.revokedAtKey(userID)).Int64()
+	return err == nil && issuedAt.Unix() <= revokedAt
+}
+
 func (s *RefreshTokenStore) hash(token string) string {
 	sum := sha256.Sum256([]byte(token))
 	return hex.EncodeToString(sum[:])
@@ -216,6 +231,10 @@ func (s *RefreshTokenStore) key(hash string) string {
 
 func (s *RefreshTokenStore) usedKey(hash string) string {
 	return fmt.Sprintf("oauth2:refresh:used:%s", hash)
+}
+
+func (s *RefreshTokenStore) revokedAtKey(userID string) string {
+	return fmt.Sprintf("oauth2:revoked_at:%s", userID)
 }
 
 func (s *RefreshTokenStore) userKey(userID string) string {

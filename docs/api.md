@@ -30,7 +30,7 @@ Failures are logged as `auth.csrf.failure` in the audit log.
 
 | Limit group | Routes | Limit | Window |
 |---|---|---|---|
-| `login` | `/api/v1/auth/login`, `/auth/mfa/challenge`, WebAuthn login, `/auth/register`, `/auth/reset-password` | 10 req | 1 min per IP |
+| `login` | `/api/v1/auth/login`, `/auth/mfa/enroll`, `/auth/mfa/challenge`, WebAuthn login, `/auth/register`, `/auth/reset-password` | 10 req | 1 min per IP |
 | `token` | `/oauth2/token`, `/oauth2/authorize`, `/oauth2/revoke`, `/oauth2/introspect`, `/oauth2/end_session`, `/api/v1/auth/token`, `/api/v1/auth/refresh` | 30 req | 1 min per IP |
 | `global` | All routes (except `/health`, `/metrics`) | 300 req | 1 min per IP |
 | `protected` | All authenticated `/api/v1` routes | 300 req | 1 min per IP |
@@ -138,8 +138,9 @@ Sets `access_token`, `refresh_token`, and `csrf_token` cookies.
 
 **Response `202 Accepted`** — MFA required:
 ```json
-{ "mfa_required": true, "mfa_token": "<short-lived Redis-backed token>" }
+{ "mfa_required": true, "mfa_token": "<short-lived Redis-backed token>", "totp_enabled": true, "webauthn_enabled": false }
 ```
+With `"mfa_enrollment_required": true` the account has no second factor yet: a 6-digit code was emailed and `POST /api/v1/auth/mfa/enroll` comes before the challenge.
 
 **Error codes:**
 
@@ -148,10 +149,28 @@ Sets `access_token`, `refresh_token`, and `csrf_token` cookies.
 | `invalid_credentials` | 401 | Wrong email or password |
 | `account_inactive` | 403 | Account is disabled |
 | `account_locked` | 429 | Progressive lockout active; `Retry-After` header set |
+| `mfa_enrollment_unavailable` | 503 | MFA must be set up, but the code could not be emailed |
 | `high_risk_blocked` | 403 | Risk score exceeded block threshold and risk-based auth is enabled |
 | `ip_blocked` | 403 | Source IP is not on the IP allowlist |
 | `country_blocked` | 403 | Source country is not on the country allowlist |
 | `device_blocked` | 403 | Device/browser fails device trust policy |
+
+### `POST /api/v1/auth/mfa/enroll`
+
+First-time TOTP setup for a login that returned `mfa_enrollment_required: true`. Rate limited: 10/min per IP. The emailed code is valid for 10 minutes and one attempt; after a wrong one the user has to sign in again.
+
+**Request:**
+```json
+{ "mfa_token": "<token from login response>", "email_code": "123456" }
+```
+
+**Response `200 OK`:**
+```json
+{ "mfa_setup_secret": "…", "mfa_setup_url": "otpauth://totp/…", "mfa_recovery_codes": ["…"] }
+```
+Finish with `POST /api/v1/auth/mfa/challenge`, the same `mfa_token` and a code from the new app.
+
+**Error codes:** `invalid_credentials` (401), `account_locked` (429).
 
 ### `POST /api/v1/auth/mfa/challenge`
 
@@ -161,13 +180,13 @@ Complete a login that returned `mfa_required: true`.
 ```json
 {
   "mfa_token": "<token from login response>",
-  "code": "123456"
+  "totp_code": "123456"
 }
 ```
 
-**Response `200 OK`**: same shape as a successful login. Sets cookies.
+**Response `200 OK`**: `{ "ok": true }`. Sets cookies.
 
-**Error codes:** `invalid_mfa_token`, `invalid_code`, `account_locked`.
+**Error codes:** `invalid_credentials` (401), `account_locked` (429, with `retry_after`).
 
 ### `POST /api/v1/auth/webauthn/login/begin`
 
@@ -277,7 +296,7 @@ Consume a reset token and set a new password.
 
 Start the authorization code flow. Query parameters: `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`.
 
-Redirects to the frontend consent screen if the user is authenticated, or to login first.
+Redirects to the frontend consent screen if the user is authenticated, or to login first. A signed-in user whose address or country is not allowed is sent back to `redirect_uri` with `error=access_denied`.
 
 ### `POST /oauth2/token`
 
@@ -288,6 +307,8 @@ Exchange an authorization code, or use client credentials for M2M.
 grant_type=authorization_code&code=…&redirect_uri=…&code_verifier=…
 ```
 Basic Auth: `client_id:client_secret`
+
+Confidential clients (every client created in the admin panel) must present their `client_secret`, also when they use PKCE. The client is authenticated before the code is consumed, so a failed attempt does not invalidate the code.
 
 **`client_credentials` grant (service accounts):**
 ```
@@ -305,7 +326,7 @@ OIDC refresh tokens are single-use and rotated on every refresh within a grant f
 
 ### `GET /oauth2/userinfo`
 
-Returns claims for the authenticated user (requires a valid OIDC access token in the Authorization header). Internal RBAC `roles`/`groups` claims are first-party only and are never disclosed to external OIDC clients — neither in UserInfo nor in ID tokens.
+Returns claims for the authenticated user (requires a valid OIDC access token in the Authorization header). Internal RBAC `roles`/`groups` claims are first-party only and are never disclosed to external OIDC clients — neither in UserInfo nor in ID tokens. Returns `401 invalid_token` when the user was deactivated or signed out everywhere after the token was issued.
 
 ### `POST /oauth2/revoke`
 
@@ -313,7 +334,7 @@ Revoke an access or refresh token. A client can only revoke tokens issued to its
 
 ### `POST /oauth2/introspect`
 
-Token introspection (RFC 7662). A client can only introspect tokens issued to itself; anything else returns `{"active": false}`.
+Token introspection (RFC 7662). A client can only introspect tokens issued to itself; anything else returns `{"active": false}`, and so does a token of a deactivated user or of one who was signed out everywhere after it was issued.
 
 ### `GET|POST /oauth2/end_session`
 
@@ -322,6 +343,8 @@ RP-Initiated Logout. Invalidates the OIDC session and optionally redirects to `p
 ### `POST /api/v1/oauth2/consent`
 
 Called by the frontend after the user approves or denies the authorization request. Issues the auth code on approval.
+
+**Error codes:** `unauthorized`, `invalid_token`, `user_inactive` (401), `ip_not_allowed`, `country_not_allowed`, `device_not_allowed` (403), `mfa_required` (403, the user has a second factor and no recent proof).
 
 ---
 
@@ -490,9 +513,28 @@ Re-verify MFA to unlock step-up protected routes (admin mutations, OIDC client m
 
 **Request:** `{ "code": "123456" }`
 
+Users with a passkey can use `/api/v1/webauthn/step-up/*` instead.
+
 ---
 
 ## WebAuthn / Passkey Endpoints (authenticated)
+
+### `POST /api/v1/webauthn/step-up/begin`
+
+Start confirming the signed-in user with one of their passkeys. Returns `PublicKeyCredentialRequestOptions`.
+
+**Error codes:** `no_passkey` (400).
+
+### `POST /api/v1/webauthn/step-up/finish`
+
+Verify the assertion and unlock step-up protected routes for 10 minutes, exactly like `POST /api/v1/mfa/step-up`. `reason` is optional and goes to the audit log.
+
+**Request:**
+```json
+{ "credential": { /* AuthenticatorAssertionResponse */ }, "reason": "…" }
+```
+
+**Error codes:** `ceremony_expired`, `invalid_credential` (400).
 
 ### `POST /api/v1/webauthn/register/begin`
 

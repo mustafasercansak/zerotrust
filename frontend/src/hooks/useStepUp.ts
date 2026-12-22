@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
 import { api, ApiError } from "@/lib/api";
+import { performAssertion } from "@/lib/webauthn";
 
 interface PendingAction {
   action: () => Promise<unknown>;
@@ -31,19 +32,19 @@ export function useStepUp() {
     }
   }
 
-  async function handleSubmit(code: string) {
+  async function confirmAndRetry(confirm: (reason?: string) => Promise<unknown>) {
     const pending = pendingRef.current;
     if (!pending) return;
     setSubmitting(true);
     setError("");
     try {
-      await api.mfaStepUp(code, pending.reason);
+      await confirm(pending.reason);
       const result = await pending.action();
       pending.resolve(result);
       pendingRef.current = null;
       setOpen(false);
     } catch (err) {
-      if (err instanceof ApiError && (err.message === "mfa_required" || err.message === "too_many_attempts" || err.message === "invalid_code")) {
+      if (err instanceof ApiError && (err.message === "mfa_required" || err.message === "too_many_attempts" || err.message === "invalid_code" || err.message === "no_passkey" || err.message === "passkey_failed")) {
         setError(err.message);
       } else {
         pending.reject(err);
@@ -56,6 +57,23 @@ export function useStepUp() {
     }
   }
 
+  function handleSubmit(code: string) {
+    return confirmAndRetry((reason) => api.mfaStepUp(code, reason));
+  }
+
+  function handlePasskey() {
+    return confirmAndRetry(async (reason) => {
+      try {
+        const options = await api.webauthnStepUpBegin();
+        await api.webauthnStepUpFinish(await performAssertion(options), reason);
+      } catch (err) {
+        if (err instanceof ApiError && err.message === "no_passkey") throw err;
+        // Dismissed prompt, expired ceremony or rejected passkey: let the user try again.
+        throw new ApiError("passkey_failed");
+      }
+    });
+  }
+
   function handleClose() {
     const pending = pendingRef.current;
     if (pending) {
@@ -66,5 +84,5 @@ export function useStepUp() {
     setError("");
   }
 
-  return { runWithStepUp, stepUpOpen: open, stepUpError: error, stepUpSubmitting: submitting, handleStepUpSubmit: handleSubmit, handleStepUpClose: handleClose };
+  return { runWithStepUp, stepUpOpen: open, stepUpError: error, stepUpSubmitting: submitting, handleStepUpSubmit: handleSubmit, handleStepUpPasskey: handlePasskey, handleStepUpClose: handleClose };
 }

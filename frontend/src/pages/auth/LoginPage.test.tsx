@@ -185,6 +185,9 @@ describe("LoginPage component", () => {
       ok: true,
       mfa_required: true,
       mfa_token: "mfa-token-123",
+      mfa_enrollment_required: true,
+    });
+    const enrollSpy = vi.spyOn(api, "mfaEnroll").mockResolvedValue({
       mfa_setup_url: "otpauth://totp/...",
       mfa_setup_secret: "secret-xyz",
       mfa_recovery_codes: ["code1", "code2"],
@@ -192,6 +195,12 @@ describe("LoginPage component", () => {
 
     render(React.createElement(LoginPage));
     fireEvent.submit(document.querySelector("form")!);
+
+    fireEvent.change(await screen.findByTestId("mfa-email-code-input"), { target: { value: "654321" } });
+    expect(screen.queryByText("secret-xyz")).toBeNull();
+    fireEvent.submit(document.querySelector("form")!);
+    await screen.findByText("secret-xyz");
+    expect(enrollSpy).toHaveBeenCalledWith("mfa-token-123", "654321");
 
     await waitFor(() => {
       expect(screen.getByText("mfaTitle")).toBeDefined();
@@ -335,6 +344,9 @@ describe("LoginPage component", () => {
       ok: true,
       mfa_required: true,
       mfa_token: "mfa-token-123",
+      mfa_enrollment_required: true,
+    });
+    const enrollSpy = vi.spyOn(api, "mfaEnroll").mockResolvedValue({
       mfa_setup_url: "otpauth://totp/...",
       mfa_setup_secret: "secret-xyz",
       mfa_recovery_codes: ["code1"],
@@ -342,6 +354,12 @@ describe("LoginPage component", () => {
 
     render(React.createElement(LoginPage));
     fireEvent.submit(document.querySelector("form")!);
+
+    fireEvent.change(await screen.findByTestId("mfa-email-code-input"), { target: { value: "654321" } });
+    expect(screen.queryByText("secret-xyz")).toBeNull();
+    fireEvent.submit(document.querySelector("form")!);
+    await screen.findByText("secret-xyz");
+    expect(enrollSpy).toHaveBeenCalledWith("mfa-token-123", "654321");
 
     await waitFor(() => {
       expect(screen.getByText("mfaTitle")).toBeDefined();
@@ -638,6 +656,33 @@ describe("LoginPage component", () => {
 
     await waitFor(() => {
       expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("errors.webauthn_failed"));
+    });
+  });
+
+  it("goes back to the password step when the emailed code is refused", async () => {
+    vi.spyOn(api, "login").mockResolvedValue({ mfa_required: true, mfa_token: "mfa-token-123", mfa_enrollment_required: true });
+    vi.spyOn(api, "mfaEnroll").mockRejectedValue(new ApiError("invalid_credentials", undefined, 401));
+
+    render(React.createElement(LoginPage));
+    fireEvent.submit(document.querySelector("form")!);
+    fireEvent.change(await screen.findByTestId("mfa-email-code-input"), { target: { value: "000000" } });
+    fireEvent.submit(document.querySelector("form")!);
+
+    await screen.findByRole("button", { name: "loginButton" });
+    expect(toast.error).toHaveBeenCalledWith("errors.mfa_enrollment_failed");
+  });
+
+  it("says that the account is locked after too many wrong second-factor codes", async () => {
+    vi.spyOn(api, "login").mockResolvedValue({ mfa_required: true, mfa_token: "mfa-token-abc", totp_enabled: true });
+    vi.spyOn(api, "mfaChallenge").mockRejectedValue(new ApiError("account_locked", 90, 429));
+
+    render(React.createElement(LoginPage));
+    fireEvent.submit(document.querySelector("form")!);
+    fireEvent.change(await screen.findByTestId("mfa-code-input"), { target: { value: "000000" } });
+    fireEvent.submit(document.querySelector("form")!);
+
+    await waitFor(() => {
+      expect(toast.error).toHaveBeenCalledWith('errors.account_locked ({"minutes":2})');
     });
   });
 });

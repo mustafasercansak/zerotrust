@@ -80,6 +80,7 @@ func (m *stubMailer) SendPasswordReset(_ context.Context, to, resetURL string) e
 	return m.err
 }
 
+func (m *stubMailer) SendMFAEnrollmentCode(context.Context, string, string) error { return nil }
 func (m *stubMailer) SendSecurityAlert(context.Context, string, string, string, string, string) error {
 	return nil
 }

@@ -31,10 +31,14 @@
     },
     "stepUpMfa": {
       "title": "Confirm Your Identity",
-      "description": "This action requires a recent MFA verification. Enter the 6-digit code from your authenticator app.",
+      "description": "This action requires a recent MFA verification. Enter the 6-digit code from your authenticator app or use a passkey.",
       "codeLabel": "Authentication Code",
       "verify": "Verify",
-      "invalidCode": "Invalid code. Please try again."
+      "invalidCode": "Invalid code. Please try again.",
+      "or": "or",
+      "usePasskey": "Use a passkey",
+      "noPasskey": "No passkey is registered on this account.",
+      "passkeyFailed": "The passkey confirmation was cancelled or failed."
     }
   },
   "auth": {
@@ -58,6 +62,8 @@
     "mfaSubtitle": "Enter the 6-digit code from your authenticator app.",
     "mfaCode": "Authentication code",
     "mfaButton": "Verify",
+    "mfaEnrollSubtitle": "We sent a 6-digit code to {{email}}. Enter it to set up two-factor authentication.",
+    "mfaEmailCode": "Code from the email",
     "mfaSetupRequiredDesc": "Your administrator requires Two-Factor Authentication. Please scan the QR code to set up 2FA to complete your login.",
     "secretLabel": "Manual entry secret",
     "errors": {
@@ -70,6 +76,8 @@
       "missing_token": "Session not found.",
       "token_expired": "Your session has expired. Please sign in again.",
       "invalid_token": "Invalid or expired link.",
+      "mfa_enrollment_failed": "The code is wrong or has expired. Sign in again to get a new one.",
+      "mfa_enrollment_unavailable": "Two-factor authentication must be set up, but the code could not be emailed. Contact your administrator.",
       "account_locked": "Too many failed login attempts. Try again in {{minutes}} minutes.",
       "rate_limit_exceeded": "Too many requests. Please wait a minute.",
       "rate_limit_exceeded_countdown": "Too many attempts. You can try again in {{seconds}} seconds.",

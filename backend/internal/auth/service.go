@@ -2,7 +2,9 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -10,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"math/big"
 	"strings"
 	"time"
 
@@ -29,6 +32,10 @@ import (
 var dummyPasswordHash = mustDummyHash()
 
 const fallbackDummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
+// dummyServiceSecretHash plays the same role for client credentials. Its cost
+// matches the hashes the serviceaccount package stores.
+const dummyServiceSecretHash = "$2a$12$QbPzcbTE5yo86vlcfvquP.wcRQoT5tfJeO11geM4Ucm.u6oMmD42G"
 
 func mustDummyHash() string {
 	h, err := bcrypt.GenerateFromPassword([]byte("constant-time-login-comparison-placeholder"), bcrypt.DefaultCost)
@@ -130,6 +137,8 @@ const (
 	RefreshTTL      = 8 * time.Hour
 	serviceTokenTTL = 5 * time.Minute
 	mfaPendingTTL   = 5 * time.Minute
+	// mfaEnrollmentTTL leaves time for the email with the code to arrive.
+	mfaEnrollmentTTL = 10 * time.Minute
 
 	// dpopReplayWindow bounds how long a DPoP proof's jti is remembered to
 	// reject replays. It must comfortably exceed the ±120s iat skew window so a
@@ -158,7 +167,10 @@ const (
 
 var (
 	ErrInvalidCredentials = errors.New("invalid_credentials")
-	ErrInactiveUser       = errors.New("user_inactive")
+	// ErrMFAEnrollmentUnavailable means MFA must be set up during sign-in but the
+	// code that protects the setup cannot be emailed.
+	ErrMFAEnrollmentUnavailable = errors.New("mfa_enrollment_unavailable")
+	ErrInactiveUser             = errors.New("user_inactive")
 	// ErrDPoPReplay is returned when a DPoP proof's jti has already been used
 	// within the replay window. (ISSUE_LIST #35)
 	ErrDPoPReplay      = errors.New("dpop_proof_replay")
@@ -196,17 +208,17 @@ func progressiveLockout(attempts int64) time.Duration {
 // When MFARequired is true, Pair is nil and MFAPendingToken holds a short-lived
 // opaque token the client must exchange via MFAChallenge.
 type LoginResult struct {
-	Pair             *TokenPair
-	MFARequired      bool
-	MFAPendingToken  string
-	MFASetupSecret   string
-	MFASetupURL      string
-	MFARecoveryCodes []string
-	TOTPEnabled      bool // user can satisfy MFA with a TOTP code
-	WebAuthnEnabled  bool // user can satisfy MFA with a passkey
-	AnomalyType      string
-	AnomalyDetails   string
-	RiskScore        int
+	Pair            *TokenPair
+	MFARequired     bool
+	MFAPendingToken string
+	// MFAEnrollmentRequired means the account has no second factor yet and one is
+	// demanded: a one-time code was sent by email and MFAEnroll must follow.
+	MFAEnrollmentRequired bool
+	TOTPEnabled           bool // user can satisfy MFA with a TOTP code
+	WebAuthnEnabled       bool // user can satisfy MFA with a passkey
+	AnomalyType           string
+	AnomalyDetails        string
+	RiskScore             int
 }
 
 type Service struct {
@@ -281,9 +293,6 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 
 	// Risk score calculation
 	riskScore, anomalyType, anomalyDetails := s.calculateRiskScore(ctx, u.ID, u.Email, ip, ua, deviceInfo)
-	// Password correct — clear lockout counters after risk scoring so recent
-	// failed attempts can still contribute to adaptive authentication.
-	s.clearFailedAttempts(ctx, email)
 	riskBasedAuthEnabled := false
 	riskThresholdMfa := 40
 	riskThresholdBlock := 80
@@ -340,44 +349,45 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 			return nil, err
 		}
 
-		var setupSecret, setupURL string
-		var recoveryCodes []string
+		pending := pendingLogin{UID: u.ID, IP: ip, UA: ua, DeviceInfo: deviceInfo}
+		ttl := mfaPendingTTL
 		if forceTOTPSetup {
-			url, secret, recCodes, err := s.mfa.Setup(ctx, u.ID, u.Email, "")
+			// The password alone must not be enough to choose the second factor:
+			// whoever stole it would enroll their own app. Ask for proof of the
+			// mailbox before showing any secret.
+			if s.mailer == nil {
+				return nil, ErrMFAEnrollmentUnavailable
+			}
+			code, err := generateEnrollmentCode()
 			if err != nil {
 				return nil, err
 			}
-			setupSecret = secret
-			setupURL = url
-			recoveryCodes = recCodes
-			totpEnabled = true // the pending setup is the factor to verify
+			if err := s.mailer.SendMFAEnrollmentCode(ctx, u.Email, code); err != nil {
+				slog.Error("failed to queue mfa enrollment code", "user_id", u.ID, "error", err)
+				return nil, ErrMFAEnrollmentUnavailable
+			}
+			pending.EnrollCodeHash = enrollmentCodeHash(token, code)
+			ttl = mfaEnrollmentTTL
 		}
-
-		data, _ := json.Marshal(map[string]any{
-			"uid":            u.ID,
-			"ip":             ip,
-			"ua":             ua,
-			"device_info":    deviceInfo,
-			"setup_secret":   setupSecret,
-			"setup_url":      setupURL,
-			"recovery_codes": recoveryCodes,
-		})
-		if err := s.rdb.Set(ctx, mfaPendingKey(hashToken(token)), string(data), mfaPendingTTL).Err(); err != nil {
+		if err := s.savePendingLogin(ctx, token, pending, ttl); err != nil {
 			return nil, err
 		}
 		return &LoginResult{
-			MFARequired:      true,
-			MFAPendingToken:  token,
-			MFASetupSecret:   setupSecret,
-			MFASetupURL:      setupURL,
-			MFARecoveryCodes: recoveryCodes,
-			TOTPEnabled:      totpEnabled,
-			WebAuthnEnabled:  webauthnEnabled,
-			AnomalyType:      anomalyType,
-			AnomalyDetails:   anomalyDetails,
-			RiskScore:        riskScore,
+			MFARequired:           true,
+			MFAPendingToken:       token,
+			MFAEnrollmentRequired: forceTOTPSetup,
+			TOTPEnabled:           totpEnabled,
+			WebAuthnEnabled:       webauthnEnabled,
+			AnomalyType:           anomalyType,
+			AnomalyDetails:        anomalyDetails,
+			RiskScore:             riskScore,
 		}, nil
 	}
+
+	// Every factor passed. When a second factor is pending the counters stay:
+	// otherwise the password alone would reset them and wrong codes would never
+	// add up to a lockout.
+	s.clearFailedAttempts(ctx, email)
 
 	pair, err := s.completeLogin(ctx, u, ip, ua, deviceInfo, riskScore > 0)
 	if err != nil {
@@ -695,9 +705,97 @@ func formatLocation(l *geoip.Location) string {
 	return "Unknown"
 }
 
+// pendingLogin is the state of a sign-in that passed the password step, stored
+// in Redis under the hash of the pending token.
+type pendingLogin struct {
+	UID        string            `json:"uid"`
+	IP         string            `json:"ip"`
+	UA         string            `json:"ua"`
+	DeviceInfo map[string]string `json:"device_info"`
+	// EnrollCodeHash is set while the emailed code has not been entered yet.
+	EnrollCodeHash string `json:"enroll_code_hash,omitempty"`
+	// EnrollStarted is set once the TOTP secret was shown; the first valid code
+	// then activates it.
+	EnrollStarted bool `json:"enroll_started,omitempty"`
+}
+
+func (s *Service) savePendingLogin(ctx context.Context, token string, p pendingLogin, ttl time.Duration) error {
+	data, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	return s.rdb.Set(ctx, mfaPendingKey(hashToken(token)), string(data), ttl).Err()
+}
+
+// generateEnrollmentCode returns six random digits. The code is good for one
+// attempt, and wrong attempts count towards the account lockout.
+func generateEnrollmentCode() (string, error) {
+	n, err := rand.Int(rand.Reader, big.NewInt(1_000_000))
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%06d", n.Int64()), nil
+}
+
+// enrollmentCodeHash binds the code to its pending token, which is not stored
+// anywhere: six digits hashed on their own could simply be tried out.
+func enrollmentCodeHash(token, code string) string {
+	return hashToken(token + ":" + code)
+}
+
+// MFAEnrollment is what a user needs to set up a TOTP app during sign-in.
+type MFAEnrollment struct {
+	Secret        string
+	URL           string
+	RecoveryCodes []string
+}
+
+// MFAEnroll starts the TOTP setup of a login that answered with
+// MFAEnrollmentRequired. emailCode is the code sent to the account's address.
+// MFAChallenge with a code from the new app completes the login. A wrong code
+// ends the pending login.
+func (s *Service) MFAEnroll(ctx context.Context, pendingToken, emailCode string) (*MFAEnrollment, error) {
+	if s.mfa == nil || s.rdb == nil {
+		return nil, ErrInvalidCredentials
+	}
+	raw, err := s.rdb.GetDel(ctx, mfaPendingKey(hashToken(pendingToken))).Result()
+	if err != nil {
+		return nil, ErrInvalidCredentials
+	}
+	var p pendingLogin
+	if err := json.Unmarshal([]byte(raw), &p); err != nil || p.EnrollCodeHash == "" {
+		return nil, ErrInvalidCredentials
+	}
+	u, err := s.users.FindByID(ctx, p.UID)
+	if err != nil || !u.IsActive {
+		return nil, ErrInvalidCredentials
+	}
+	if err := s.checkLockout(ctx, u.Email); err != nil {
+		return nil, err
+	}
+	got := enrollmentCodeHash(pendingToken, strings.TrimSpace(emailCode))
+	if subtle.ConstantTimeCompare([]byte(got), []byte(p.EnrollCodeHash)) != 1 {
+		s.recordFailedAttempt(ctx, u.Email, p.IP)
+		return nil, ErrInvalidCredentials
+	}
+
+	// Setup refuses when a factor was enabled in the meantime.
+	url, secret, recoveryCodes, err := s.mfa.Setup(ctx, u.ID, u.Email, "")
+	if err != nil {
+		return nil, err
+	}
+	p.EnrollCodeHash = ""
+	p.EnrollStarted = true
+	if err := s.savePendingLogin(ctx, pendingToken, p, mfaEnrollmentTTL); err != nil {
+		return nil, err
+	}
+	return &MFAEnrollment{Secret: secret, URL: url, RecoveryCodes: recoveryCodes}, nil
+}
+
 // MFAChallenge completes a login that required a second factor.
 // pendingToken is the opaque token from LoginResult.MFAPendingToken;
 // totpCode is the 6-digit TOTP code from the user's authenticator app.
+// A wrong code counts towards the same lockout as a wrong password.
 func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode string) (*TokenPair, error) {
 	key := mfaPendingKey(hashToken(pendingToken))
 	raw, err := s.rdb.GetDel(ctx, key).Result()
@@ -705,15 +803,8 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 		return nil, ErrInvalidCredentials
 	}
 
-	var m struct {
-		UID         string            `json:"uid"`
-		IP          string            `json:"ip"`
-		UA          string            `json:"ua"`
-		DeviceInfo  map[string]string `json:"device_info"`
-		SetupSecret string            `json:"setup_secret"`
-		SetupURL    string            `json:"setup_url"`
-	}
-	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+	var m pendingLogin
+	if err := json.Unmarshal([]byte(raw), &m); err != nil || m.EnrollCodeHash != "" {
 		return nil, ErrInvalidCredentials
 	}
 
@@ -722,20 +813,26 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 		return nil, ErrInvalidCredentials
 	}
 
-	if m.SetupSecret != "" {
-		if err := s.mfa.VerifyAndEnable(ctx, userID, totpCode); err != nil {
-			return nil, ErrInvalidCredentials
-		}
-	} else {
-		if !s.mfa.Validate(ctx, userID, totpCode) {
-			return nil, ErrInvalidCredentials
-		}
-	}
-
 	u, err := s.users.FindByID(ctx, userID)
 	if err != nil || !u.IsActive {
 		return nil, ErrInvalidCredentials
 	}
+	// Several pending logins can be collected before the first wrong code.
+	if err := s.checkLockout(ctx, u.Email); err != nil {
+		return nil, err
+	}
+
+	var codeOK bool
+	if m.EnrollStarted {
+		codeOK = s.mfa.VerifyAndEnable(ctx, userID, totpCode) == nil
+	} else {
+		codeOK = s.mfa.Validate(ctx, userID, totpCode)
+	}
+	if !codeOK {
+		s.recordFailedAttempt(ctx, u.Email, m.IP)
+		return nil, ErrInvalidCredentials
+	}
+	s.clearFailedAttempts(ctx, u.Email)
 
 	return s.completeLogin(ctx, u, m.IP, m.UA, m.DeviceInfo, false)
 }
@@ -770,12 +867,7 @@ func (s *Service) WebAuthnLoginFinish(ctx context.Context, pendingToken string, 
 	if err != nil {
 		return nil, ErrInvalidCredentials
 	}
-	var m struct {
-		UID        string            `json:"uid"`
-		IP         string            `json:"ip"`
-		UA         string            `json:"ua"`
-		DeviceInfo map[string]string `json:"device_info"`
-	}
+	var m pendingLogin
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
 		return nil, ErrInvalidCredentials
 	}
@@ -790,6 +882,7 @@ func (s *Service) WebAuthnLoginFinish(ctx context.Context, pendingToken string, 
 	if err != nil || !u.IsActive {
 		return nil, ErrInvalidCredentials
 	}
+	s.clearFailedAttempts(ctx, u.Email)
 	return s.completeLogin(ctx, u, m.IP, m.UA, m.DeviceInfo, false)
 }
 
@@ -900,6 +993,7 @@ func (s *Service) completeLogin(ctx context.Context, u *user.User, ip, ua string
 // both succeeding with the same refresh token.
 func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string, deviceInfo map[string]string) (*TokenPair, error) {
 	var pair *TokenPair
+	var rotatedUserID string
 
 	tokenHash := hashToken(refreshToken)
 	err := s.sessions.RotateSession(ctx, tokenHash,
@@ -930,6 +1024,7 @@ func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string
 				return "", "", "", nil, time.Time{}, err
 			}
 			pair = p
+			rotatedUserID = userID
 			// Keep the original absolute expiry fixed for the session chain.
 			return hashToken(p.RefreshToken), ip, ua, deviceInfo, currentExpiresAt, nil
 		},
@@ -947,19 +1042,41 @@ func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string
 		}
 		return nil, ErrInvalidToken
 	}
+	s.moveRecentMFA(ctx, rotatedUserID, tokenHash, hashToken(pair.RefreshToken))
 	return pair, nil
 }
 
-func (s *Service) ClientCredentials(ctx context.Context, clientID, secret string, dpopJKT string) (*ServiceTokenResponse, error) {
+// RecentMFAKey is the Redis key that marks a session, identified by the hash of
+// its current refresh token, as recently confirmed with a second factor.
+func RecentMFAKey(userID, refreshTokenHash string) string {
+	return fmt.Sprintf("mfa:recent:%s:%s", userID, refreshTokenHash)
+}
+
+// moveRecentMFA hands the step-up proof over to the rotated refresh token.
+// RENAME keeps the remaining lifetime, so refreshing never extends the proof.
+// It fails when there is no proof to move, which is the usual case; on a Redis
+// error the user is simply asked to confirm again.
+func (s *Service) moveRecentMFA(ctx context.Context, userID, oldHash, newHash string) {
+	if s.rdb != nil {
+		_ = s.rdb.Rename(ctx, RecentMFAKey(userID, oldHash), RecentMFAKey(userID, newHash)).Err()
+	}
+}
+
+func (s *Service) ClientCredentials(ctx context.Context, clientID, secret, dpopJKT, ip string) (*ServiceTokenResponse, error) {
+	if s.settings != nil {
+		if allowlist := s.settings.GetString(ctx, "ip_allowlist", ""); !isIPAllowed(ip, allowlist) {
+			return nil, ErrIPNotAllowed
+		}
+		if allowlist := s.settings.GetString(ctx, "country_allowlist", ""); !isCountryAllowed(ip, allowlist, s.geoip) {
+			return nil, ErrCountryNotAllowed
+		}
+	}
+
 	sa, err := s.saSvc.FindByClientID(ctx, clientID)
 	if err != nil {
+		// Spend the same time as for a real account; the result is ignored.
+		s.saSvc.CheckSecret(dummyServiceSecretHash, secret)
 		return nil, ErrInvalidCredentials
-	}
-	if !sa.IsActive {
-		return nil, ErrInactiveUser
-	}
-	if sa.ExpiresAt != nil && time.Now().After(*sa.ExpiresAt) {
-		return nil, ErrInactiveUser
 	}
 	secretValid := s.saSvc.CheckSecret(sa.ClientSecretHash, secret)
 	if !secretValid && sa.OldClientSecretHash != nil && sa.OldSecretExpiresAt != nil && time.Now().Before(*sa.OldSecretExpiresAt) {
@@ -967,6 +1084,9 @@ func (s *Service) ClientCredentials(ctx context.Context, clientID, secret string
 	}
 	if !secretValid {
 		return nil, ErrInvalidCredentials
+	}
+	if !sa.IsActive || (sa.ExpiresAt != nil && time.Now().After(*sa.ExpiresAt)) {
+		return nil, ErrInactiveUser
 	}
 	return GenerateServiceToken(s.ks, clientID, sa.Name, sa.Scopes, serviceTokenTTL, dpopJKT)
 }
@@ -1165,6 +1285,19 @@ func hasAdminRole(roles []string) bool {
 
 // EvaluateAccess checks compliance with current system settings and entity configurations.
 func (s *Service) EvaluateAccess(ctx context.Context, claims *Claims, ip, ua string, deviceInfo map[string]string) error {
+	return s.evaluateAccess(ctx, claims, ip, func() bool {
+		return isDeviceAllowed(ctx, deviceInfo, s.settings)
+	})
+}
+
+// EvaluateNavigation is EvaluateAccess for a plain page navigation, where the
+// browser cannot send the device details. It must only guard steps that grant
+// nothing by themselves and are followed by a request checked in full.
+func (s *Service) EvaluateNavigation(ctx context.Context, claims *Claims, ip string) error {
+	return s.evaluateAccess(ctx, claims, ip, func() bool { return true })
+}
+
+func (s *Service) evaluateAccess(ctx context.Context, claims *Claims, ip string, deviceAllowed func() bool) error {
 	// 1. Session Revocation / Blocklist check
 	if s.IsRevoked(ctx, claims.ID) {
 		return ErrInvalidToken
@@ -1178,7 +1311,7 @@ func (s *Service) EvaluateAccess(ctx context.Context, claims *Claims, ip, ua str
 		if allowlist := s.settings.GetString(ctx, "country_allowlist", ""); !isCountryAllowed(ip, allowlist, s.geoip) {
 			return ErrCountryNotAllowed
 		}
-		if !isDeviceAllowed(ctx, deviceInfo, s.settings) {
+		if !deviceAllowed() {
 			return ErrDeviceNotAllowed
 		}
 	}

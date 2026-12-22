@@ -33,24 +33,9 @@ func Authenticate(ks *auth.KeyStore, authSvc *auth.Service) func(http.Handler) h
 				return
 			}
 
-			if err := authSvc.EvaluateAccess(r.Context(), claims, r.RemoteAddr, r.Header.Get("User-Agent"), parseXClientInfo(r)); err != nil {
-				if errors.Is(err, auth.ErrDeviceNotAllowed) {
-					writeError(w, http.StatusForbidden, "device_not_allowed")
-					return
-				}
-				if errors.Is(err, auth.ErrIPNotAllowed) {
-					writeError(w, http.StatusForbidden, "ip_not_allowed")
-					return
-				}
-				if errors.Is(err, auth.ErrCountryNotAllowed) {
-					writeError(w, http.StatusForbidden, "country_not_allowed")
-					return
-				}
-				if errors.Is(err, auth.ErrInactiveUser) {
-					writeError(w, http.StatusUnauthorized, "user_inactive")
-					return
-				}
-				writeError(w, http.StatusUnauthorized, "invalid_token")
+			if err := authSvc.EvaluateAccess(r.Context(), claims, r.RemoteAddr, r.Header.Get("User-Agent"), ClientInfo(r)); err != nil {
+				status, code := AccessDenial(err)
+				writeError(w, status, code)
 				return
 			}
 
@@ -78,6 +63,24 @@ func Authenticate(ks *auth.KeyStore, authSvc *auth.Service) func(http.Handler) h
 	}
 }
 
+// AccessDenial maps an EvaluateAccess error to the HTTP status and error code
+// reported to the caller. 403 means the session itself is fine but a network or
+// device rule forbids the request.
+func AccessDenial(err error) (status int, code string) {
+	switch {
+	case errors.Is(err, auth.ErrDeviceNotAllowed):
+		return http.StatusForbidden, "device_not_allowed"
+	case errors.Is(err, auth.ErrIPNotAllowed):
+		return http.StatusForbidden, "ip_not_allowed"
+	case errors.Is(err, auth.ErrCountryNotAllowed):
+		return http.StatusForbidden, "country_not_allowed"
+	case errors.Is(err, auth.ErrInactiveUser):
+		return http.StatusUnauthorized, "user_inactive"
+	default:
+		return http.StatusUnauthorized, "invalid_token"
+	}
+}
+
 func ClaimsFrom(ctx context.Context) *auth.Claims {
 	c, _ := ctx.Value(ClaimsKey).(*auth.Claims)
 	return c
@@ -102,7 +105,8 @@ func writeError(w http.ResponseWriter, status int, code string) {
 	json.NewEncoder(w).Encode(map[string]string{"error": code})
 }
 
-func parseXClientInfo(r *http.Request) map[string]string {
+// ClientInfo returns the device details the frontend sends in X-Client-Info.
+func ClientInfo(r *http.Request) map[string]string {
 	raw := r.Header.Get("X-Client-Info")
 	if raw == "" {
 		return nil

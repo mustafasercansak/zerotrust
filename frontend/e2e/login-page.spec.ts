@@ -174,11 +174,26 @@ test.describe("Login — MFA stage", () => {
       mfa_token: "test-mfa-token",
       totp_enabled: false,
       webauthn_enabled: false,
-      mfa_setup_url: "otpauth://totp/ZeroTrust%3Atest%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=ZeroTrust",
-      mfa_setup_secret: "JBSWY3DPEHPK3PXP",
-      mfa_recovery_codes: ["abcd-1234", "efgh-5678"],
+      mfa_enrollment_required: true,
     });
+    await page.route("**/api/v1/auth/mfa/enroll", (route) =>
+      route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          mfa_setup_url: "otpauth://totp/ZeroTrust%3Atest%40example.com?secret=JBSWY3DPEHPK3PXP&issuer=ZeroTrust",
+          mfa_setup_secret: "JBSWY3DPEHPK3PXP",
+          mfa_recovery_codes: ["abcd-1234", "efgh-5678"],
+        }),
+      }),
+    );
     await fillAndSubmit(page);
+
+    // The emailed code comes first; the secret is not shown before it.
+    await expect(page.getByTestId("mfa-email-code-input")).toBeVisible({ timeout: 6_000 });
+    await expect(page.getByText("JBSWY3DPEHPK3PXP")).toHaveCount(0);
+    await page.getByTestId("mfa-email-code-input").fill("123456");
+    await page.getByRole("button", { name: "Verify" }).click();
 
     // QR code SVG must be rendered
     await expect(page.locator("svg").first()).toBeVisible({ timeout: 6_000 });

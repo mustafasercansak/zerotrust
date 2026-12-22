@@ -275,3 +275,51 @@ func TestRequireRecentMFAIfEnabled(t *testing.T) {
 		t.Errorf("MFA-enabled user without proof must get 403, got %d", got)
 	}
 }
+
+type passkeyOwners map[string]bool
+
+func (p passkeyOwners) HasCredentials(_ context.Context, userID string) bool { return p[userID] }
+
+// A passkey is a second factor: its owner must confirm sensitive actions with
+// it, and is not locked out of them for lack of a TOTP app.
+func TestStepUpFactors_PasskeyCounts(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	status := func(mw func(http.Handler) http.Handler, userID string) int {
+		ctx := context.WithValue(context.Background(), ClaimsKey, &auth.Claims{UserID: userID})
+		req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+		req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "rt-" + userID})
+		rr := httptest.NewRecorder()
+		mw(ok).ServeHTTP(rr, req)
+		return rr.Code
+	}
+
+	passkeys := passkeyOwners{"passkey-user": true}
+	for name, totp := range map[string]auth.MFAChecker{"TOTP available": &mockMFAChecker{}, "TOTP disabled": nil} {
+		t.Run(name, func(t *testing.T) {
+			mr.FlushAll()
+			factors := StepUpFactors(totp, passkeys)
+			always := RequireRecentMFA(factors, rdb, 0)
+			ifEnabled := RequireRecentMFAIfEnabled(factors, rdb, 0)
+
+			if got := status(ifEnabled, "passkey-user"); got != http.StatusForbidden {
+				t.Errorf("passkey owner without a recent proof: status=%d want 403", got)
+			}
+			if got := status(ifEnabled, "no-factor"); got != http.StatusOK {
+				t.Errorf("user without any factor: status=%d want 200", got)
+			}
+			if got := status(always, "no-factor"); got != http.StatusForbidden {
+				t.Errorf("mandatory step-up without any factor: status=%d want 403", got)
+			}
+			if err := MarkRecentMFACookie(context.Background(), rdb, "passkey-user", "rt-passkey-user", 0); err != nil {
+				t.Fatal(err)
+			}
+			if got := status(always, "passkey-user"); got != http.StatusOK {
+				t.Errorf("passkey owner with a recent proof: status=%d want 200", got)
+			}
+		})
+	}
+}

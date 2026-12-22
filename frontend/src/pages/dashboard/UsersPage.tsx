@@ -551,7 +551,7 @@ export default function UsersPage() {
   const me = useMeContext();
   const isAdmin = me?.roles.includes("admin") ?? false;
 
-  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpClose } = useStepUp();
+  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpPasskey, handleStepUpClose } = useStepUp();
 
   const [showCreate, setShowCreate] = useState(false);
   const [email, setEmail] = useState("");
@@ -1002,6 +1002,7 @@ export default function UsersPage() {
         error={stepUpError}
         loading={stepUpSubmitting}
         onSubmit={handleStepUpSubmit}
+        onPasskey={handleStepUpPasskey}
         onClose={handleStepUpClose}
       />
     </>

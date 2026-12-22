@@ -323,7 +323,7 @@ func auditEventFor(method, path string) auditEvent {
 		event.critical = true
 		return event
 	}
-	if method == http.MethodPost && path == "/api/v1/mfa/step-up" {
+	if method == http.MethodPost && (path == "/api/v1/mfa/step-up" || path == "/api/v1/webauthn/step-up/finish") {
 		event.action = "mfa.step_up"
 		event.critical = true
 		return event

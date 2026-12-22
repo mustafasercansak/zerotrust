@@ -8,7 +8,10 @@ vi.mock("react-i18next", () => ({
   }),
 }));
 
+vi.mock("@/lib/webauthn", () => ({ isWebAuthnSupported: vi.fn() }));
+
 import { StepUpMfaDialog } from "./StepUpMfaDialog";
+import { isWebAuthnSupported } from "@/lib/webauthn";
 
 describe("StepUpMfaDialog", () => {
   const onSubmit = vi.fn();
@@ -86,5 +89,18 @@ describe("StepUpMfaDialog", () => {
     const buttons = screen.getAllByRole("button");
     const verifyButton = buttons.find(b => b.textContent === "stepUpMfa.verify");
     expect(verifyButton?.hasAttribute("disabled")).toBe(true);
+  });
+
+  it("offers a passkey only when the browser supports it", () => {
+    const onPasskey = vi.fn();
+    vi.mocked(isWebAuthnSupported).mockReturnValue(false);
+    const { rerender } = render(<StepUpMfaDialog open={true} onSubmit={onSubmit} onPasskey={onPasskey} onClose={onClose} />);
+    expect(screen.queryByText("stepUpMfa.usePasskey")).toBeNull();
+
+    vi.mocked(isWebAuthnSupported).mockReturnValue(true);
+    rerender(<StepUpMfaDialog open={true} onSubmit={onSubmit} onPasskey={onPasskey} onClose={onClose} error="no_passkey" />);
+    fireEvent.click(screen.getByText("stepUpMfa.usePasskey"));
+    expect(onPasskey).toHaveBeenCalledOnce();
+    expect(screen.getByRole("alert").textContent).toBe("stepUpMfa.noPasskey");
   });
 });

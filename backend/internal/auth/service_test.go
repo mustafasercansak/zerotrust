@@ -369,6 +369,8 @@ func TestSessionTimeoutHelpers(t *testing.T) {
 }
 
 type mockMailer struct {
+	enrollCodes []string
+	enrollErr   error
 	sentAlerts []struct {
 		to        string
 		alertType string
@@ -380,6 +382,11 @@ type mockMailer struct {
 
 func (m *mockMailer) SendPasswordReset(ctx context.Context, to, resetURL string) error {
 	return nil
+}
+
+func (m *mockMailer) SendMFAEnrollmentCode(_ context.Context, _, code string) error {
+	m.enrollCodes = append(m.enrollCodes, code)
+	return m.enrollErr
 }
 
 func (m *mockMailer) SendSecurityAlert(ctx context.Context, to, alertType, ipAddress, location, details string) error {

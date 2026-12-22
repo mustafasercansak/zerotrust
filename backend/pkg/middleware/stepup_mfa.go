@@ -5,7 +5,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
-	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -56,7 +55,9 @@ func clearStepUpFailures(ctx context.Context, rdb *redis.Client, userID string) 
 
 // RequireRecentMFA enforces a recent second-factor proof for sensitive actions.
 // If no recent proof exists for the current session, callers must send
-// X-MFA-Code with a valid live TOTP code.
+// X-MFA-Code with a valid live TOTP code, or confirm first through
+// /mfa/step-up (TOTP) or /webauthn/step-up (passkey). Pass StepUpFactors as mfa
+// so that both kinds of factor count.
 func RequireRecentMFA(mfa auth.MFAChecker, rdb *redis.Client, window time.Duration) func(http.Handler) http.Handler {
 	if window <= 0 {
 		window = defaultStepUpMFAWindow
@@ -173,16 +174,12 @@ func MarkRecentMFACookie(ctx context.Context, rdb *redis.Client, userID, refresh
 }
 
 func markRecentMFA(ctx context.Context, rdb *redis.Client, userID, sessionHash string, window time.Duration) error {
-	return rdb.Set(ctx, recentMFAKey(userID, sessionHash), "1", window).Err()
+	return rdb.Set(ctx, auth.RecentMFAKey(userID, sessionHash), "1", window).Err()
 }
 
 func hasRecentMFA(ctx context.Context, rdb *redis.Client, userID, sessionHash string) bool {
-	exists, err := rdb.Exists(ctx, recentMFAKey(userID, sessionHash)).Result()
+	exists, err := rdb.Exists(ctx, auth.RecentMFAKey(userID, sessionHash)).Result()
 	return err == nil && exists > 0
-}
-
-func recentMFAKey(userID, sessionHash string) string {
-	return fmt.Sprintf("mfa:recent:%s:%s", userID, sessionHash)
 }
 
 func hashOpaqueToken(token string) string {
@@ -196,4 +193,49 @@ func refreshTokenFromCookie(r *http.Request) (string, error) {
 		return "", errors.New("missing_refresh_cookie")
 	}
 	return c.Value, nil
+}
+
+// PasskeyChecker reports whether a user has registered a passkey.
+type PasskeyChecker interface {
+	HasCredentials(ctx context.Context, userID string) bool
+}
+
+// StepUpFactors combines both kinds of second factor for the step-up checks: a
+// user has MFA when a TOTP app or a passkey is registered. totp may be nil when
+// TOTP is disabled by configuration.
+func StepUpFactors(totp auth.MFAChecker, passkeys PasskeyChecker) auth.MFAChecker {
+	return &stepUpFactors{totp: totp, passkeys: passkeys}
+}
+
+type stepUpFactors struct {
+	totp     auth.MFAChecker
+	passkeys PasskeyChecker
+}
+
+var errTOTPDisabled = errors.New("totp_disabled")
+
+func (f *stepUpFactors) IsEnabled(ctx context.Context, userID string) bool {
+	return (f.totp != nil && f.totp.IsEnabled(ctx, userID)) || f.passkeys.HasCredentials(ctx, userID)
+}
+
+func (f *stepUpFactors) Validate(ctx context.Context, userID, code string) bool {
+	return f.totp != nil && f.totp.Validate(ctx, userID, code)
+}
+
+func (f *stepUpFactors) ValidateStepUp(ctx context.Context, userID, code string) bool {
+	return f.totp != nil && f.totp.ValidateStepUp(ctx, userID, code)
+}
+
+func (f *stepUpFactors) Setup(ctx context.Context, userID, email, currentCode string) (string, string, []string, error) {
+	if f.totp == nil {
+		return "", "", nil, errTOTPDisabled
+	}
+	return f.totp.Setup(ctx, userID, email, currentCode)
+}
+
+func (f *stepUpFactors) VerifyAndEnable(ctx context.Context, userID, code string) error {
+	if f.totp == nil {
+		return errTOTPDisabled
+	}
+	return f.totp.VerifyAndEnable(ctx, userID, code)
 }

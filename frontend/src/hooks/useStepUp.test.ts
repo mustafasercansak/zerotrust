@@ -1,6 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderHook, act } from "@testing-library/react";
 import { api, ApiError } from "@/lib/api";
+import { performAssertion } from "@/lib/webauthn";
+
+vi.mock("@/lib/webauthn", () => ({ performAssertion: vi.fn() }));
 
 // Flush all pending microtasks so async branches inside the hook settle.
 const flush = () => new Promise<void>((r) => setTimeout(r, 0));
@@ -172,5 +175,43 @@ describe("useStepUp", () => {
     act(() => { result.current.handleStepUpClose(); });
 
     expect(result.current.stepUpOpen).toBe(false);
+  });
+
+  // ── handleStepUpPasskey ────────────────────────────────────────────────────
+
+  it("confirms with a passkey and retries the action", async () => {
+    vi.spyOn(api, "webauthnStepUpBegin").mockResolvedValue({ publicKey: { challenge: "c" } });
+    const finish = vi.spyOn(api, "webauthnStepUpFinish").mockResolvedValue({ ok: true });
+    vi.mocked(performAssertion).mockResolvedValue({ id: "assertion" });
+    const { useStepUp } = await import("./useStepUp");
+    const { result } = renderHook(() => useStepUp());
+    const action = vi.fn().mockRejectedValueOnce(new ApiError("mfa_required", 403)).mockResolvedValueOnce("final");
+
+    let promise: Promise<unknown>;
+    act(() => { promise = result.current.runWithStepUp(action, "admin_action"); });
+    await act(async () => { await flush(); });
+    await act(async () => { await result.current.handleStepUpPasskey(); });
+
+    expect(finish).toHaveBeenCalledWith({ id: "assertion" }, "admin_action");
+    expect(await promise!).toBe("final");
+    expect(result.current.stepUpOpen).toBe(false);
+  });
+
+  it.each([
+    ["the prompt is dismissed", new Error("NotAllowedError"), "passkey_failed"],
+    ["the account has no passkey", new ApiError("no_passkey", undefined, 400), "no_passkey"],
+  ])("keeps the dialog open when %s", async (_name, failure, expected) => {
+    vi.spyOn(api, "webauthnStepUpBegin").mockRejectedValue(failure);
+    const { useStepUp } = await import("./useStepUp");
+    const { result } = renderHook(() => useStepUp());
+    const action = vi.fn().mockRejectedValue(new ApiError("mfa_required", 403));
+
+    act(() => { result.current.runWithStepUp(action).catch(() => {}); });
+    await act(async () => { await flush(); });
+    await act(async () => { await result.current.handleStepUpPasskey(); });
+
+    expect(result.current.stepUpError).toBe(expected);
+    expect(result.current.stepUpOpen).toBe(true);
+    expect(action).toHaveBeenCalledTimes(1);
   });
 });

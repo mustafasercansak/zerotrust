@@ -52,6 +52,8 @@ func (m *testAnomalyMailer) SendPasswordReset(ctx context.Context, to, resetURL 
 	return nil
 }
 
+func (m *testAnomalyMailer) SendMFAEnrollmentCode(context.Context, string, string) error { return nil }
+
 func (m *testAnomalyMailer) SendSecurityAlert(ctx context.Context, to, alertType, ipAddress, location, details string) error {
 	m.sentAlerts = append(m.sentAlerts, fmt.Sprintf("%s:%s:%s", to, alertType, ipAddress))
 	return nil
@@ -327,7 +329,7 @@ func TestLogin_RiskBasedAuthAdaptiveMFA(t *testing.T) {
 	svc := NewService(reader, store, &testServiceAccountStore{}, rdb, ks, mfaChecker, setts)
 
 	g := geoip.NewService("")
-	svc.ConfigureSecurityAnomalies(g, nil)
+	svc.ConfigureSecurityAnomalies(g, &testAnomalyMailer{})
 
 	// Login from New York (100.0.0.3) but with Chrome triggers new device anomaly (+30 risk score)
 	res, err := svc.Login(context.Background(), "user1@example.com", "pass", "100.0.0.3", "Chrome", nil)
@@ -340,8 +342,8 @@ func TestLogin_RiskBasedAuthAdaptiveMFA(t *testing.T) {
 	if !res.MFARequired {
 		t.Errorf("expected MFA to be required due to risk score")
 	}
-	if res.MFASetupSecret != "secret" {
-		t.Errorf("expected MFA setup force-trigger secret, got %q", res.MFASetupSecret)
+	if !res.MFAEnrollmentRequired {
+		t.Error("expected the risk score to force MFA enrollment")
 	}
 }
 
@@ -379,8 +381,14 @@ func TestLogin_RiskScoreIncludesRecentFailedAttemptsBeforeClearing(t *testing.T)
 	if !res.MFARequired {
 		t.Fatal("expected adaptive MFA to be required")
 	}
+	if !mr.Exists(failKey(email)) {
+		t.Fatal("the password alone must not clear the failed-attempt counter while a second factor is pending")
+	}
+	if _, err := svc.MFAChallenge(context.Background(), res.MFAPendingToken, "123456"); err != nil {
+		t.Fatalf("MFAChallenge: %v", err)
+	}
 	if mr.Exists(failKey(email)) {
-		t.Fatal("expected failed-attempt counter to be cleared after successful password check")
+		t.Fatal("expected failed-attempt counter to be cleared after the second factor")
 	}
 }
 

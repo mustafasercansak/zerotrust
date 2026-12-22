@@ -71,7 +71,7 @@ Failed login attempts are counted in Redis per email address, ignoring letter ca
 | 6 | 5 minutes |
 | 7+ | 30 minutes |
 
-The `max_login_attempts` setting (default 5) configures the threshold before the first lockout. Lockout duration escalates on subsequent failures. Counters are cleared on successful login.
+The `max_login_attempts` setting (default 5) configures the threshold before the first lockout. Lockout duration escalates on subsequent failures. Wrong second-factor codes (`/auth/mfa/challenge`, `/auth/mfa/enroll`) count like wrong passwords and answer `429 account_locked` once the threshold is reached. Counters are cleared only when the whole login succeeds: a correct password alone does not reset them while a second factor is pending.
 
 ### 6. Rate Limiting
 
@@ -92,18 +92,24 @@ When enabled (`risk_based_auth_enabled = true` in [system settings](settings.md)
 | Suspicious hour | +20 | Login between 23:00–05:00 server local time |
 | Recent failed attempts | +15 per attempt, max +45 | Based on the lockout counter at the time of the successful login |
 
-Scores are clamped to 100. The risk score is evaluated **after** the password is verified (never before, to avoid leaking information), and the failed-attempt counter is cleared after scoring so that the attempts can still contribute to the score for this login without persisting into future logins.
+Scores are clamped to 100. The risk score is evaluated **after** the password is verified (never before, to avoid leaking information), and the failed-attempt counter is cleared after scoring, once every required factor has passed, so that the attempts still contribute to the score for this login without persisting into future logins.
 
 **Thresholds** (configurable in system settings):
 
 | Threshold | Default | Effect |
 |---|---|---|
-| `risk_threshold_mfa` | 40 | If score ≥ threshold and user has MFA enrolled, MFA is required even if not globally mandated |
+| `risk_threshold_mfa` | 40 | If score ≥ threshold, MFA is required even if not globally mandated; a user without a second factor has to [set one up](#first-time-mfa-setup-during-sign-in) |
 | `risk_threshold_block` | 80 | If score ≥ threshold, the login is blocked with `high_risk_blocked` |
 
 When `risk_based_auth_enabled = false`, scores are calculated and logged but no enforcement action is taken.
 
 **Security alert emails** are sent for any risk score ≥ 30, regardless of whether enforcement is enabled, if the user has `notify_security_emails = true`.
+
+#### First-time MFA setup during sign-in
+
+When MFA is demanded (by `global_mfa_required` or by the risk score) from an account that has neither a TOTP app nor a passkey, the password alone does not reveal a TOTP secret: whoever stole the password could otherwise enroll their own app. The login answers `mfa_enrollment_required` and emails a 6-digit code to the account's address. `POST /api/v1/auth/mfa/enroll` exchanges that code for the secret and the recovery codes. The code expires after 10 minutes and is good for one attempt; a wrong one ends the pending login and counts towards the lockout.
+
+This needs working email delivery. With `DEV_MODE` and no `SMTP_HOST` the code is not delivered or logged, so set up MFA from the dashboard before turning `global_mfa_required` on. The same applies to accounts whose address cannot receive mail.
 
 #### Impossible Travel Detection
 
@@ -139,9 +145,9 @@ A Content-Security-Policy (`default-src 'self'; script-src 'self'; style-src 'se
 
 ### 10. Step-Up MFA
 
-Sensitive admin operations (role changes, session revocation, OIDC client management, settings changes, service account mutations, user creation) require re-verification of MFA within the last 10 minutes. Self-service MFA management (`/mfa/setup`, `/mfa/verify`, `/mfa/disable`) and passkey registration/deletion require the same recent proof for users who already have MFA enabled. This limits the blast radius of a hijacked admin session: even with a valid access token, the attacker cannot perform high-impact actions without the TOTP device.
+Sensitive admin operations (role changes, session revocation, OIDC client management, settings changes, service account mutations, user creation) require re-verification of MFA within the last 10 minutes. Self-service MFA management (`/mfa/setup`, `/mfa/verify`, `/mfa/disable`) and passkey registration/deletion require the same recent proof for users who already have a second factor. A TOTP app and a passkey count equally, here and for approving an OIDC consent. This limits the blast radius of a hijacked admin session: even with a valid access token, the attacker cannot perform high-impact actions without the second factor.
 
-Step-up state is stored in Redis with a 10-minute TTL. The frontend prompts for the TOTP code and calls `POST /api/v1/mfa/step-up` before retrying the protected action.
+Step-up state is stored in Redis with a 10-minute TTL, bound to the session's current refresh token. When that token rotates, the proof moves to the new one with its remaining lifetime, so a refresh neither loses nor extends it. The frontend prompts for a TOTP code (`POST /api/v1/mfa/step-up`) or a passkey (`POST /api/v1/webauthn/step-up/begin` and `/finish`) before retrying the protected action.
 
 Step-up validation fails closed when the Redis replay store is unavailable. Backup recovery codes are single-use and consumed atomically under a row lock (`SELECT … FOR UPDATE`), so two concurrent requests presenting the same code cannot both succeed.
 
@@ -155,9 +161,17 @@ Admin users hold all permissions. Custom roles can be created with granular perm
 
 When `ip_allowlist` (CIDR list) or `country_allowlist` (two-letter country code list) are configured in system settings, logins from IPs or countries not on the list are rejected with `ip_blocked` or `country_blocked` before password verification. This does not prevent enumeration via timing because it fires before bcrypt, but the error code is intentionally distinct so admins can tune allowlists without confusion.
 
+The same lists apply to authenticated requests, to service accounts asking for a token, and to the OIDC authorize and consent steps.
+
 ### 13. Device Trust
 
 When `device_trust_enabled = true`, the server validates the client's reported OS, OS version, and browser against a configurable policy. Failures return `device_blocked`. See [settings reference](settings.md#device-trust) for all policy knobs.
+
+`GET /oauth2/authorize` is a plain page navigation that carries no device details, so it checks the account, IP and country only. The consent call that follows, and which actually grants access, applies the device policy too.
+
+#### Ending Access for OIDC Clients
+
+Access tokens issued to OIDC clients live one hour. `/oauth2/userinfo` and `/oauth2/introspect` therefore check the account on every call: tokens of a deleted or deactivated user are refused at once. Signing a user out everywhere (password change or reset, admin revoke-all, refresh-token reuse) also invalidates the access tokens and pending authorization codes issued before it. A client that verifies tokens only locally, by signature, does not notice this until the token expires; it should call introspection when that matters.
 
 ### 14. Audit Log
 

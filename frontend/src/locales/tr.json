@@ -31,10 +31,14 @@
     },
     "stepUpMfa": {
       "title": "Kimliğinizi Doğrulayın",
-      "description": "Bu işlem için güncel bir MFA doğrulaması gereklidir. Kimlik doğrulayıcı uygulamanızdaki 6 haneli kodu girin.",
+      "description": "Bu işlem için güncel bir MFA doğrulaması gereklidir. Kimlik doğrulayıcı uygulamanızdaki 6 haneli kodu girin veya geçiş anahtarı kullanın.",
       "codeLabel": "Doğrulama Kodu",
       "verify": "Doğrula",
-      "invalidCode": "Geçersiz kod. Lütfen tekrar deneyin."
+      "invalidCode": "Geçersiz kod. Lütfen tekrar deneyin.",
+      "or": "veya",
+      "usePasskey": "Geçiş anahtarı kullan",
+      "noPasskey": "Bu hesapta kayıtlı geçiş anahtarı yok.",
+      "passkeyFailed": "Geçiş anahtarıyla doğrulama iptal edildi veya başarısız oldu."
     }
   },
   "auth": {
@@ -58,6 +62,8 @@
     "mfaSubtitle": "Kimlik doğrulama uygulamanızdaki 6 haneli kodu girin.",
     "mfaCode": "Doğrulama kodu",
     "mfaButton": "Doğrula",
+    "mfaEnrollSubtitle": "{{email}} adresine 6 haneli bir kod gönderdik. İki faktörlü doğrulamayı kurmak için kodu girin.",
+    "mfaEmailCode": "E-postadaki kod",
     "mfaSetupRequiredDesc": "Yöneticiniz İki Faktörlü Doğrulama kullanılmasını zorunlu tutuyor. Girişi tamamlamak için lütfen QR kodu taratarak 2FA kurulumu yapın.",
     "secretLabel": "Manuel giriş anahtarı",
     "errors": {
@@ -70,6 +76,8 @@
       "missing_token": "Oturum bulunamadı.",
       "token_expired": "Oturumunuz sona erdi. Lütfen tekrar giriş yapın.",
       "invalid_token": "Geçersiz veya süresi dolmuş bağlantı.",
+      "mfa_enrollment_failed": "Kod yanlış veya süresi dolmuş. Yeni kod almak için yeniden giriş yapın.",
+      "mfa_enrollment_unavailable": "İki faktörlü doğrulama kurulmalı, ancak kod e-postayla gönderilemedi. Yöneticinize başvurun.",
       "account_locked": "Çok fazla başarısız giriş denemesi. {{minutes}} dakika sonra tekrar deneyin.",
       "rate_limit_exceeded": "Çok fazla istek gönderildi. Lütfen bir dakika bekleyin.",
       "rate_limit_exceeded_countdown": "Çok fazla deneme yapıldı. {{seconds}} saniye sonra tekrar deneyebilirsiniz.",

@@ -21,7 +21,7 @@ export default function ConsentPage() {
   const [searchParams] = useSearchParams();
   const [loading, setLoading] = useState(false);
   const [clientName, setClientName] = useState<string | null>(null);
-  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpClose } = useStepUp();
+  const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpPasskey, handleStepUpClose } = useStepUp();
 
   const clientID = searchParams.get("client_id") || "";
   const redirectURI = searchParams.get("redirect_uri") || "";
@@ -76,6 +76,7 @@ export default function ConsentPage() {
         error={stepUpError}
         loading={stepUpSubmitting}
         onSubmit={handleStepUpSubmit}
+        onPasskey={handleStepUpPasskey}
         onClose={handleStepUpClose}
       />
       <Box sx={{ display: "grid", gap: 3 }}>

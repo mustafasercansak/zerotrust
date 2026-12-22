@@ -9,8 +9,11 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
+	"github.com/redis/go-redis/v9"
 	"github.com/zerotrust/backend/internal/auth"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
 )
@@ -28,6 +31,7 @@ type fakeService struct {
 	renameErr   error
 	renamedID   string
 	renamedName string
+	loginBody   []byte
 }
 
 func (f *fakeService) BeginRegistration(_ context.Context, _, _, _ string) (json.RawMessage, error) {
@@ -49,6 +53,14 @@ func (f *fakeService) RenameCredential(_ context.Context, id, _, name string) er
 	f.renamedID = id
 	f.renamedName = name
 	return f.renameErr
+}
+
+func (f *fakeService) BeginLogin(_ context.Context, _, _, _ string) (json.RawMessage, error) {
+	return f.beginOpts, f.beginErr
+}
+func (f *fakeService) FinishLogin(_ context.Context, _, _, _ string, body []byte) error {
+	f.loginBody = body
+	return f.finishErr
 }
 
 func authedReq(method, body string) *http.Request {
@@ -359,5 +371,89 @@ func TestRename_Success(t *testing.T) {
 	}
 	if f.renamedID != "c1" || f.renamedName != "New Key" {
 		t.Fatalf("expected rename of c1 to 'New Key', got id=%q, name=%q", f.renamedID, f.renamedName)
+	}
+}
+
+func TestStepUp_ConfirmsTheSessionWithAPasskey(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+
+	finish := func(svc *fakeService, body string, cookie bool) (int, string) {
+		h := NewHandler(svc)
+		h.ConfigureStepUp(rdb, time.Minute)
+		req := authedReq(http.MethodPost, body)
+		if cookie {
+			req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "rt"})
+		}
+		rr := httptest.NewRecorder()
+		h.StepUpFinish(rr, req)
+		return rr.Code, rr.Body.String()
+	}
+	confirmed := func() bool { return authmw.HasRecentMFACookie(context.Background(), rdb, "u1", "rt") }
+	const body = `{"credential":{"id":"abc"},"reason":"user.update"}`
+
+	for name, tc := range map[string]struct {
+		err    error
+		body   string
+		cookie bool
+		want   string
+	}{
+		"rejected assertion":  {errors.New("bad signature"), body, true, "invalid_credential"},
+		"expired ceremony":    {ErrSessionNotFound, body, true, "ceremony_expired"},
+		"no credential":       {nil, `{}`, true, "invalid_request"},
+		"no session to mark":  {nil, body, false, "invalid_request"},
+	} {
+		if code, got := finish(&fakeService{finishErr: tc.err}, tc.body, tc.cookie); code != http.StatusBadRequest || !strings.Contains(got, tc.want) {
+			t.Errorf("%s: status=%d body=%s want 400 %s", name, code, got, tc.want)
+		}
+		if confirmed() {
+			t.Fatalf("%s: the session was marked as confirmed", name)
+		}
+	}
+
+	svc := &fakeService{}
+	if code, got := finish(svc, body, true); code != http.StatusOK {
+		t.Fatalf("valid assertion: status=%d body=%s", code, got)
+	}
+	if string(svc.loginBody) != `{"id":"abc"}` {
+		t.Errorf("assertion passed on as %s", svc.loginBody)
+	}
+	if !confirmed() {
+		t.Error("the session was not marked as confirmed")
+	}
+}
+
+func TestStepUpBegin(t *testing.T) {
+	for name, tc := range map[string]struct {
+		svc  *fakeService
+		code int
+		want string
+	}{
+		"options":     {&fakeService{beginOpts: json.RawMessage(`{"publicKey":{}}`)}, http.StatusOK, "publicKey"},
+		"no passkey":  {&fakeService{beginErr: ErrNoCredentials}, http.StatusBadRequest, "no_passkey"},
+		"store error": {&fakeService{beginErr: errors.New("down")}, http.StatusInternalServerError, "internal_error"},
+	} {
+		rr := httptest.NewRecorder()
+		NewHandler(tc.svc).StepUpBegin(rr, authedReq(http.MethodPost, ""))
+		if rr.Code != tc.code || !strings.Contains(rr.Body.String(), tc.want) {
+			t.Errorf("%s: status=%d body=%s", name, rr.Code, rr.Body.String())
+		}
+	}
+}
+
+func TestStepUp_RequiresAuthAndStore(t *testing.T) {
+	h := NewHandler(&fakeService{})
+	for name, handler := range map[string]http.HandlerFunc{"begin": h.StepUpBegin, "finish": h.StepUpFinish} {
+		rr := httptest.NewRecorder()
+		handler(rr, httptest.NewRequest(http.MethodPost, "/", nil))
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("%s without a session: status=%d want 401", name, rr.Code)
+		}
+	}
+	rr := httptest.NewRecorder()
+	h.StepUpFinish(rr, authedReq(http.MethodPost, "{}"))
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Errorf("finish without a store: status=%d want 503", rr.Code)
 	}
 }

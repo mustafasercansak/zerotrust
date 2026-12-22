@@ -17,7 +17,7 @@ import FormControlLabel from "@mui/material/FormControlLabel";
 import Fingerprint from "@mui/icons-material/Fingerprint";
 import { QRCodeSVG } from "qrcode.react";
 
-type Stage = "credentials" | "mfa";
+type Stage = "credentials" | "enroll" | "mfa";
 
 export default function LoginPage() {
   const { t } = useTranslation("auth");
@@ -51,6 +51,8 @@ export default function LoginPage() {
   // Which second factors the account can use (set from the login response).
   const [totpEnabled, setTotpEnabled] = useState(false);
   const [webauthnEnabled, setWebauthnEnabled] = useState(false);
+  // One-time code from the email that starts a first-time MFA setup.
+  const [emailCode, setEmailCode] = useState("");
 
   useEffect(() => {
     if (retryAfter <= 0) return;
@@ -68,13 +70,7 @@ export default function LoginPage() {
         setMfaToken(result.mfa_token);
         setTotpEnabled(!!result.totp_enabled);
         setWebauthnEnabled(!!result.webauthn_enabled);
-        if (result.mfa_setup_url && result.mfa_setup_secret) {
-          setMfaSetupURL(result.mfa_setup_url);
-          setMfaSetupSecret(result.mfa_setup_secret);
-          setMfaRecoveryCodes(result.mfa_recovery_codes ?? []);
-          setCodesSaved(false);
-        }
-        setStage("mfa");
+        setStage(result.mfa_enrollment_required ? "enroll" : "mfa");
         return;
       }
       scheduleRefresh(() => navigate("/auth/login"));
@@ -128,6 +124,49 @@ export default function LoginPage() {
     }
   }
 
+  function resetToCredentials() {
+    setStage("credentials");
+    setTotpCode("");
+    setEmailCode("");
+    setMfaSetupURL("");
+    setMfaSetupSecret("");
+    setMfaRecoveryCodes([]);
+    setCodesSaved(false);
+  }
+
+  function showAccountLocked(err: ApiError) {
+    toast.error(t("errors.account_locked", { minutes: Math.ceil((err.retryAfter ?? 60) / 60) }));
+  }
+
+  async function handleEnroll(e: React.FormEvent) {
+    e.preventDefault();
+    if (retryAfter > 0) return;
+    setLoading(true);
+    try {
+      const setup = await api.mfaEnroll(mfaToken, emailCode.trim());
+      setMfaSetupURL(setup.mfa_setup_url);
+      setMfaSetupSecret(setup.mfa_setup_secret);
+      setMfaRecoveryCodes(setup.mfa_recovery_codes ?? []);
+      setCodesSaved(false);
+      setStage("mfa");
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.message === "rate_limit_exceeded" && err.retryAfter) {
+        setRetryAfter(err.retryAfter);
+        toast.error(t("errors.rate_limit_exceeded_countdown", { seconds: err.retryAfter }));
+        return;
+      }
+      if (err instanceof ApiError && err.message === "account_locked") {
+        showAccountLocked(err);
+      } else {
+        toast.error(t("errors.mfa_enrollment_failed"));
+      }
+      // The code works for one attempt only; signing in again sends a new one.
+      resetToCredentials();
+    } finally {
+      setLoading(false);
+    }
+  }
+
   async function handleMFA(e: React.FormEvent) {
     e.preventDefault();
     if (retryAfter > 0) return;
@@ -140,6 +179,8 @@ export default function LoginPage() {
       if (err instanceof ApiError && err.message === "rate_limit_exceeded" && err.retryAfter) {
         setRetryAfter(err.retryAfter);
         toast.error(t("errors.rate_limit_exceeded_countdown", { seconds: err.retryAfter }));
+      } else if (err instanceof ApiError && err.message === "account_locked") {
+        showAccountLocked(err);
       } else {
         toast.error(t("errors.invalid_credentials"));
       }
@@ -167,6 +208,30 @@ export default function LoginPage() {
     } finally {
       setLoading(false);
     }
+  }
+
+  if (stage === "enroll") {
+    return (
+      <AuthPage title={t("mfaTitle")} subtitle={t("mfaEnrollSubtitle", { email })}>
+        <Box component="form" onSubmit={handleEnroll} sx={{ display: "grid", gap: 2 }}>
+          <TextField
+            label={t("mfaEmailCode")}
+            type="text"
+            autoFocus
+            required
+            value={emailCode}
+            onChange={(e) => setEmailCode(e.target.value)}
+            slotProps={{ htmlInput: { maxLength: 6, inputMode: "numeric", autoComplete: "one-time-code", style: { textAlign: "center", fontFamily: "monospace" }, "data-testid": "mfa-email-code-input" } }}
+          />
+          <Button type="submit" variant="contained" disabled={loading || emailCode.trim().length !== 6 || retryAfter > 0}>
+            {loading ? "..." : retryAfter > 0 ? t("retryButton", { seconds: retryAfter }) : t("mfaButton")}
+          </Button>
+          <Button type="button" onClick={resetToCredentials} color="inherit">
+            {t("backToLogin")}
+          </Button>
+        </Box>
+      </AuthPage>
+    );
   }
 
   if (stage === "mfa") {
@@ -261,7 +326,7 @@ export default function LoginPage() {
           )}
           <Button
             type="button"
-            onClick={() => { setStage("credentials"); setTotpCode(""); setMfaSetupURL(""); setMfaSetupSecret(""); setMfaRecoveryCodes([]); setCodesSaved(false); }}
+            onClick={resetToCredentials}
             color="inherit"
           >
             {t("backToLogin")}

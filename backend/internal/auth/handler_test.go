@@ -67,7 +67,7 @@ type fakeAuthService struct {
 	pwlFinishCeremony string
 }
 
-func (s *fakeAuthService) ClientCredentials(ctx context.Context, clientID, secret string, dpopJKT string) (*ServiceTokenResponse, error) {
+func (s *fakeAuthService) ClientCredentials(ctx context.Context, clientID, secret, dpopJKT, ip string) (*ServiceTokenResponse, error) {
 	if s.clientErr != nil {
 		return nil, s.clientErr
 	}
@@ -78,6 +78,9 @@ func (s *fakeAuthService) Login(ctx context.Context, email, password, ip, ua str
 	return s.loginResult, s.loginErr
 }
 
+func (s *fakeAuthService) MFAEnroll(context.Context, string, string) (*MFAEnrollment, error) {
+	return nil, ErrInvalidCredentials
+}
 func (s *fakeAuthService) MFAChallenge(ctx context.Context, pendingToken, totpCode string) (*TokenPair, error) {
 	if s.mfaErr != nil {
 		return nil, s.mfaErr

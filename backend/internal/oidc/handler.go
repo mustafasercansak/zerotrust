@@ -27,7 +27,7 @@ type auditLogger interface {
 	Log(context.Context, audit.Entry) error
 }
 
-// consentMFAGuard is satisfied by *mfa.Service. Defined locally to avoid an
+// consentMFAGuard is satisfied by the step-up factors of pkg/middleware. Defined locally to avoid an
 // import cycle and to keep the interface minimal (only IsEnabled is needed).
 type consentMFAGuard interface {
 	IsEnabled(ctx context.Context, userID string) bool
@@ -81,6 +81,37 @@ func audienceContains(aud jwt.ClaimStrings, clientID string) bool {
 		}
 	}
 	return false
+}
+
+// sessionClaims returns the claims of the browser session cookie, or nil when
+// there is no valid user session. Revocation and access rules are up to the caller.
+func (h *Handler) sessionClaims(r *http.Request) *auth.Claims {
+	c, err := r.Cookie("access_token")
+	if err != nil || c.Value == "" {
+		return nil
+	}
+	claims, err := auth.ValidateAccessToken(h.ks, c.Value)
+	if err != nil || claims.UserID == "" {
+		return nil
+	}
+	return claims
+}
+
+// tokenUser returns the user behind a validated access token, or nil when the
+// token is no longer good: it was revoked, the account is gone or deactivated,
+// or the user was signed out everywhere after it was issued.
+func (h *Handler) tokenUser(ctx context.Context, claims *auth.Claims) *user.User {
+	if h.authSvc != nil && h.authSvc.IsRevoked(ctx, claims.ID) {
+		return nil
+	}
+	if h.svc != nil && claims.IssuedAt != nil && h.svc.revokedSince(ctx, claims.UserID, claims.IssuedAt.Time) {
+		return nil
+	}
+	u, err := h.userSvc.FindByID(ctx, claims.UserID)
+	if err != nil || u == nil || !u.IsActive {
+		return nil
+	}
+	return u
 }
 
 func (h *Handler) logAudit(parent context.Context, entry audit.Entry) {
@@ -155,16 +186,18 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Manually authenticate user session using the access_token cookie
-	var claims *auth.Claims
-	if c, err := r.Cookie("access_token"); err == nil && c.Value != "" {
-		validated, vErr := auth.ValidateAccessToken(h.ks, c.Value)
-		if vErr == nil && (h.authSvc == nil || !h.authSvc.IsRevoked(r.Context(), validated.ID)) {
-			claims = validated
+	claims := h.sessionClaims(r)
+	if claims != nil && h.authSvc != nil {
+		if err := h.authSvc.EvaluateNavigation(r.Context(), claims, r.RemoteAddr); err != nil {
+			if status, _ := authmw.AccessDenial(err); status == http.StatusForbidden {
+				authorizeRedirectError(w, r, redirectURI, "access_denied", state)
+				return
+			}
+			claims = nil // the session is no longer valid: sign in again
 		}
 	}
 
-	if claims == nil || claims.UserID == "" {
+	if claims == nil {
 		if prompt == "none" {
 			// prompt=none: must not show any UI. Return login_required to the client.
 			authorizeRedirectError(w, r, redirectURI, "login_required", state)
@@ -217,20 +250,21 @@ type ConsentRequest struct {
 
 // Consent processes user consent POST /oauth2/consent
 func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
-	// The consent API uses the standard JSON/API flow, so we can require auth middleware.
-	// We read claims populated by auth middleware.
-	var claims *auth.Claims
-	// Also fallback to manual cookie lookup if the middleware isn't mounted
-	if c, err := r.Cookie("access_token"); err == nil && c.Value != "" {
-		validated, vErr := auth.ValidateAccessToken(h.ks, c.Value)
-		if vErr == nil && (h.authSvc == nil || !h.authSvc.IsRevoked(r.Context(), validated.ID)) {
-			claims = validated
-		}
-	}
-
-	if claims == nil || claims.UserID == "" {
+	// This route is mounted without the Authenticate middleware, so it applies
+	// the same checks itself.
+	claims := h.sessionClaims(r)
+	if claims == nil {
 		http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
 		return
+	}
+	if h.authSvc != nil {
+		if err := h.authSvc.EvaluateAccess(r.Context(), claims, r.RemoteAddr, r.Header.Get("User-Agent"), authmw.ClientInfo(r)); err != nil {
+			status, code := authmw.AccessDenial(err)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(status)
+			json.NewEncoder(w).Encode(map[string]string{"error": code})
+			return
+		}
 	}
 
 	var req ConsentRequest
@@ -239,7 +273,7 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Step-up MFA guard: if the user has MFA enabled, require a recent proof
+	// Step-up MFA guard: if the user has a second factor, require a recent proof
 	// tied to their current session before approving third-party access.
 	if req.Approved && h.mfaSvc != nil && h.rdb != nil {
 		if h.mfaSvc.IsEnabled(r.Context(), claims.UserID) {
@@ -436,13 +470,13 @@ func (h *Handler) UserInfo(w http.ResponseWriter, r *http.Request) {
 	tokenStr := strings.TrimPrefix(authHeader, "Bearer ")
 
 	claims, err := auth.ValidateOIDCAccessToken(h.ks, tokenStr)
-	if err != nil || (h.authSvc != nil && h.authSvc.IsRevoked(r.Context(), claims.ID)) {
+	if err != nil {
 		http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)
 		return
 	}
 
-	u, err := h.userSvc.FindByID(r.Context(), claims.UserID)
-	if err != nil {
+	u := h.tokenUser(r.Context(), claims)
+	if u == nil {
 		http.Error(w, `{"error":"invalid_token"}`, http.StatusUnauthorized)
 		return
 	}
@@ -794,8 +828,7 @@ func (h *Handler) Introspect(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	claims, err := auth.ValidateOIDCAccessToken(h.ks, r.FormValue("token"))
-	if err != nil || (h.authSvc != nil && h.authSvc.IsRevoked(r.Context(), claims.ID)) ||
-		!audienceContains(claims.Audience, clientID) {
+	if err != nil || !audienceContains(claims.Audience, clientID) || h.tokenUser(r.Context(), claims) == nil {
 		// RFC 7662: a client may only introspect tokens issued to itself;
 		// anything else reports active:false without leaking token state (#101).
 		h.logAudit(r.Context(), audit.Entry{

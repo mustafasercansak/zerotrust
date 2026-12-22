@@ -64,6 +64,36 @@ type TokenResponse struct {
 	Scope        string `json:"scope,omitempty"`
 }
 
+// accessTokenTTL is the lifetime of access and ID tokens issued to clients.
+const accessTokenTTL = 1 * time.Hour
+
+// revokedSince reports whether the user was signed out everywhere at or after
+// issuedAt.
+func (s *Service) revokedSince(ctx context.Context, userID string, issuedAt time.Time) bool {
+	return s.refreshStore != nil && s.refreshStore.RevokedSince(ctx, userID, issuedAt)
+}
+
+// authenticateClient checks the credentials presented at the token endpoint
+// before a code or refresh token is consumed (RFC 6749 §3.2.1, §6). Every client
+// created through the admin API has a secret and must present it, with or
+// without PKCE; a client with no stored secret hash is public and may omit it.
+func (s *Service) authenticateClient(ctx context.Context, clientID, clientSecret string) error {
+	if s.clientRepo == nil {
+		return nil
+	}
+	client, err := s.clientRepo.FindByClientID(ctx, clientID)
+	if err != nil {
+		return ErrInvalidGrant
+	}
+	if client.ClientSecretHash == "" {
+		return nil
+	}
+	if _, err := s.clientRepo.AuthenticateClient(ctx, clientID, clientSecret); err != nil {
+		return ErrInvalidGrant
+	}
+	return nil
+}
+
 // CreateAuthCodeSession initializes and saves an authorization code session
 func (s *Service) CreateAuthCodeSession(ctx context.Context, userID, clientID, redirectURI string, scopes []string, codeChallenge, codeChallengeMethod, nonce string) (string, error) {
 	client, err := s.clientRepo.FindByClientID(ctx, clientID)
@@ -101,6 +131,10 @@ func (s *Service) CreateAuthCodeSession(ctx context.Context, userID, clientID, r
 
 // ExchangeCode exchanges an authorization code for access and ID tokens, validating client/PKCE credentials.
 func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret, redirectURI, codeVerifier string) (*TokenResponse, error) {
+	if err := s.authenticateClient(ctx, clientID, clientSecret); err != nil {
+		return nil, err
+	}
+
 	session, err := s.codeStore.GetAndConsume(ctx, code)
 	if err != nil {
 		return nil, ErrInvalidGrant
@@ -114,15 +148,9 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 		return nil, ErrInvalidRedirectURI
 	}
 
-	// Validate Client Authentication
-	// Public clients (which use PKCE) don't have client_secret
-	if clientSecret != "" {
-		_, err = s.clientRepo.AuthenticateClient(ctx, clientID, clientSecret)
-		if err != nil {
-			return nil, ErrInvalidGrant
-		}
-	} else if session.CodeChallenge == "" {
-		// If no client secret is supplied, PKCE challenge must be present.
+	// Without a client secret, PKCE is the only proof that the code belongs to
+	// the caller.
+	if clientSecret == "" && session.CodeChallenge == "" {
 		return nil, ErrInvalidGrant
 	}
 
@@ -134,13 +162,13 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 	}
 
 	u, err := s.userSvc.FindByID(ctx, session.UserID)
-	if err != nil || !u.IsActive {
+	if err != nil || !u.IsActive || s.revokedSince(ctx, session.UserID, session.AuthTime) {
 		return nil, ErrInvalidGrant
 	}
 
 	// Generate standard OAuth2 Access Token
 	now := time.Now()
-	accessTTL := 1 * time.Hour
+	accessTTL := accessTokenTTL
 
 	accessClaims := auth.Claims{
 		UserID:      u.ID,
@@ -242,20 +270,8 @@ func (s *Service) ExchangeRefreshToken(ctx context.Context, refreshToken, client
 		return nil, errors.New("refresh_token_not_supported")
 	}
 
-	// Authenticate the client BEFORE the refresh token is consumed (RFC 6749 §6).
-	// Confidential clients — every client created through the admin API has a
-	// secret — must present it; a client with no stored secret hash is treated
-	// as public and may omit it.
-	if s.clientRepo != nil {
-		client, err := s.clientRepo.FindByClientID(ctx, clientID)
-		if err != nil {
-			return nil, ErrInvalidGrant
-		}
-		if client.ClientSecretHash != "" {
-			if _, err := s.clientRepo.AuthenticateClient(ctx, clientID, clientSecret); err != nil {
-				return nil, ErrInvalidGrant
-			}
-		}
+	if err := s.authenticateClient(ctx, clientID, clientSecret); err != nil {
+		return nil, err
 	}
 
 	sess, err := s.refreshStore.GetAndConsume(ctx, refreshToken)
@@ -298,7 +314,7 @@ func (s *Service) ExchangeRefreshToken(ctx context.Context, refreshToken, client
 	}
 
 	now := time.Now()
-	accessTTL := 1 * time.Hour
+	accessTTL := accessTokenTTL
 	accessClaims := auth.Claims{
 		UserID:      u.ID,
 		Email:       u.Email,

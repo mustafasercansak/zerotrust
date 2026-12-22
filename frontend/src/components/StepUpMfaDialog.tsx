@@ -8,19 +8,30 @@ import DialogContent from "@mui/material/DialogContent";
 import DialogTitle from "@mui/material/DialogTitle";
 import TextField from "@mui/material/TextField";
 import Typography from "@mui/material/Typography";
+import Divider from "@mui/material/Divider";
+import Fingerprint from "@mui/icons-material/Fingerprint";
 import LockIcon from "@mui/icons-material/Lock";
+import { isWebAuthnSupported } from "@/lib/webauthn";
+
+const PASSKEY_ERRORS: Record<string, string> = {
+  no_passkey: "stepUpMfa.noPasskey",
+  passkey_failed: "stepUpMfa.passkeyFailed",
+};
 
 interface Props {
   open: boolean;
   error?: string;
   loading?: boolean;
   onSubmit: (code: string) => void;
+  onPasskey?: () => void;
   onClose: () => void;
 }
 
-export function StepUpMfaDialog({ open, error, loading, onSubmit, onClose }: Props) {
+export function StepUpMfaDialog({ open, error, loading, onSubmit, onPasskey, onClose }: Props) {
   const { t } = useTranslation("common");
   const [code, setCode] = useState("");
+  const passkeyError = error ? PASSKEY_ERRORS[error] : undefined;
+  const codeError = passkeyError ? undefined : error;
 
   function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -52,10 +63,23 @@ export function StepUpMfaDialog({ open, error, loading, onSubmit, onClose }: Pro
             autoFocus
             fullWidth
             slotProps={{ htmlInput: { maxLength: 6, inputMode: "numeric" } }}
-            error={!!error}
-            helperText={error ? t(`errors.${error}`, { defaultValue: t("stepUpMfa.invalidCode") }) : undefined}
+            error={!!codeError}
+            helperText={codeError ? t(`errors.${codeError}`, { defaultValue: t("stepUpMfa.invalidCode") }) : undefined}
             disabled={loading}
           />
+          {onPasskey && isWebAuthnSupported() && (
+            <>
+              <Divider sx={{ fontSize: "0.8rem" }}>{t("stepUpMfa.or")}</Divider>
+              <Button variant="outlined" startIcon={<Fingerprint />} onClick={onPasskey} disabled={loading}>
+                {t("stepUpMfa.usePasskey")}
+              </Button>
+              {passkeyError && (
+                <Typography variant="caption" color="error" role="alert">
+                  {t(passkeyError)}
+                </Typography>
+              )}
+            </>
+          )}
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 2 }}>
           <Button onClick={handleClose} color="inherit" disabled={loading}>
