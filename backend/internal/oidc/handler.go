@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ type auditLogger interface {
 // consentMFAGuard is satisfied by the step-up factors of pkg/middleware. Defined locally to avoid an
 // import cycle and to keep the interface minimal (only IsEnabled is needed).
 type consentMFAGuard interface {
-	IsEnabled(ctx context.Context, userID string) bool
+	IsEnabled(ctx context.Context, userID string) (bool, error)
 }
 
 // clientStore is the full set of ClientRepository methods used by the Handler.
@@ -41,6 +42,7 @@ type clientStore interface {
 	List(ctx context.Context) ([]*Client, error)
 	Create(ctx context.Context, clientID, secretHash, name string, redirectURIs, allowedScopes []string) (*Client, error)
 	Delete(ctx context.Context, id string) (string, error)
+	FindByID(ctx context.Context, id string) (*Client, error)
 	Update(ctx context.Context, id, name string, redirectURIs, allowedScopes []string) (*Client, error)
 	RotateSecret(ctx context.Context, id string) (string, error)
 }
@@ -56,6 +58,7 @@ type Handler struct {
 	auditRepo    auditLogger
 	mfaSvc       consentMFAGuard
 	rdb          *redis.Client
+	requests     *AuthRequestStore
 }
 
 func NewHandler(svc *Service, clientRepo *ClientRepository, userSvc *user.Service, authSvc *auth.Service, ks *auth.KeyStore, issuer string, publicAppURL string, auditRepo auditLogger, mfaSvc consentMFAGuard, rdb *redis.Client) *Handler {
@@ -70,6 +73,7 @@ func NewHandler(svc *Service, clientRepo *ClientRepository, userSvc *user.Servic
 		auditRepo:    auditRepo,
 		mfaSvc:       mfaSvc,
 		rdb:          rdb,
+		requests:     NewAuthRequestStore(rdb),
 	}
 }
 
@@ -104,11 +108,11 @@ func (h *Handler) tokenUser(ctx context.Context, claims *auth.Claims) *user.User
 	if h.authSvc != nil && h.authSvc.IsRevoked(ctx, claims.ID) {
 		return nil
 	}
-	if h.svc != nil && claims.IssuedAt != nil && h.svc.revokedSince(ctx, claims.UserID, claims.IssuedAt.Time) {
-		return nil
-	}
 	u, err := h.userSvc.FindByID(ctx, claims.UserID)
 	if err != nil || u == nil || !u.IsActive {
+		return nil
+	}
+	if claims.IssuedAt != nil && u.SignedOutSince(claims.IssuedAt.Time) {
 		return nil
 	}
 	return u
@@ -154,32 +158,29 @@ func isSafeOIDCError(err error) bool {
 		errors.Is(err, ErrRefreshTokenReuse)
 }
 
-// reauthParam carries the time from which on a sign-in counts as the
-// re-authentication the client asked for. Without it a request with prompt=login
-// or max_age=0 would be sent back to the login page after every sign-in.
-// Changing it gains nothing: whoever can edit the request can also drop prompt
-// and max_age, and clients check auth_time in the ID token.
-const reauthParam = "reauth_after"
+// reauthParam names the re-authentication this request was sent to the login page
+// for. Without it a request with prompt=login or max_age=0 would be sent back
+// there after every sign-in. When it began is kept on the server.
+const reauthParam = "reauth"
 
 // redirectToLogin sends the browser to the login page and from there back to
-// this request.
-func (h *Handler) redirectToLogin(w http.ResponseWriter, r *http.Request, reauth bool) {
+// this request. redirectURI has been validated.
+func (h *Handler) redirectToLogin(w http.ResponseWriter, r *http.Request, redirectURI string, reauth bool) {
 	back := r.RequestURI
 	if reauth {
 		target := *r.URL
 		q := target.Query()
-		q.Set(reauthParam, strconv.FormatInt(time.Now().Unix(), 10))
+		id, err := h.requests.SaveReauth(r.Context(), q)
+		if err != nil {
+			slog.Error("oidc re-authentication not stored", "error", err)
+			authorizeRedirectError(w, r, redirectURI, "server_error", q.Get("state"))
+			return
+		}
+		q.Set(reauthParam, id)
 		target.RawQuery = q.Encode()
 		back = target.RequestURI()
 	}
 	http.Redirect(w, r, h.publicAppURL+"/auth/login?redirect_to="+url.QueryEscape(back), http.StatusFound)
-}
-
-// reauthenticated reports whether the user signed in again after this request
-// was sent to the login page.
-func reauthenticated(r *http.Request, claims *auth.Claims) bool {
-	since, err := strconv.ParseInt(r.URL.Query().Get(reauthParam), 10, 64)
-	return err == nil && claims != nil && claims.AuthenticatedAt().Unix() >= since
 }
 
 // Authorize handles the initial GET /oauth2/authorize endpoint
@@ -204,16 +205,18 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	prompt := r.URL.Query().Get("prompt")
-	state := r.URL.Query().Get("state")
+	query := r.URL.Query()
+	prompt := query.Get("prompt")
+	state := query.Get("state")
+	maxAgeStr := query.Get("max_age")
 
-	claims := h.sessionClaims(r)
-	// prompt=login: force re-authentication regardless of existing session.
-	if prompt == "login" && !reauthenticated(r, claims) {
-		h.redirectToLogin(w, r, true)
+	// PKCE is the only proof a public client can give at the token endpoint.
+	if client.IsPublic() && query.Get("code_challenge") == "" {
+		authorizeRedirectError(w, r, redirectURI, "invalid_request", state)
 		return
 	}
 
+	claims := h.sessionClaims(r)
 	if claims != nil && h.authSvc != nil {
 		if err := h.authSvc.EvaluateNavigation(r.Context(), claims, r.RemoteAddr); err != nil {
 			if status, _ := authmw.AccessDenial(err); status == http.StatusForbidden {
@@ -230,21 +233,28 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 			authorizeRedirectError(w, r, redirectURI, "login_required", state)
 			return
 		}
-		h.redirectToLogin(w, r, r.URL.Query().Get("max_age") != "")
+		h.redirectToLogin(w, r, redirectURI, prompt == "login" || maxAgeStr != "")
+		return
+	}
+
+	reauthenticated := h.requests.TakeReauth(r.Context(), query, claims.AuthenticatedAt())
+	// prompt=login: force re-authentication regardless of existing session.
+	if prompt == "login" && !reauthenticated {
+		h.redirectToLogin(w, r, redirectURI, true)
 		return
 	}
 
 	// OIDC Core §3.1.2.1: if max_age is specified and the user signed in at least
 	// that many seconds ago, force re-authentication. max_age=0 ("must just have
 	// authenticated") therefore always asks once.
-	if maxAgeStr := r.URL.Query().Get("max_age"); maxAgeStr != "" {
+	if maxAgeStr != "" {
 		if maxAge, err := strconv.ParseInt(maxAgeStr, 10, 64); err == nil && maxAge >= 0 {
-			if int64(time.Since(claims.AuthenticatedAt()).Seconds()) >= maxAge && !reauthenticated(r, claims) {
+			if int64(time.Since(claims.AuthenticatedAt()).Seconds()) >= maxAge && !reauthenticated {
 				if prompt == "none" {
 					authorizeRedirectError(w, r, redirectURI, "login_required", state)
 					return
 				}
-				h.redirectToLogin(w, r, true)
+				h.redirectToLogin(w, r, redirectURI, true)
 				return
 			}
 		}
@@ -257,20 +267,37 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// User is logged in. Redirect to the frontend consent screen
-	consentURL := h.publicAppURL + "/oauth2/consent?" + r.URL.RawQuery
-	http.Redirect(w, r, consentURL, http.StatusFound)
+	// User is logged in. Keep the checked request and let the frontend ask for
+	// consent; client_id and scope are only there to be shown.
+	scopes := strings.Fields(query.Get("scope"))
+	id, err := h.requests.Save(r.Context(), &AuthRequest{
+		UserID:              claims.UserID,
+		ClientID:            clientID,
+		RedirectURI:         redirectURI,
+		Scopes:              scopes,
+		CodeChallenge:       query.Get("code_challenge"),
+		CodeChallengeMethod: query.Get("code_challenge_method"),
+		Nonce:               query.Get("nonce"),
+		State:               state,
+		AuthTime:            claims.AuthenticatedAt(),
+	})
+	if err != nil {
+		slog.Error("oidc authorization request not stored", "error", err, "client_id", clientID)
+		authorizeRedirectError(w, r, redirectURI, "server_error", state)
+		return
+	}
+	shown := url.Values{"request_id": {id}, "client_id": {clientID}, "scope": {strings.Join(scopes, " ")}}
+	http.Redirect(w, r, h.publicAppURL+"/oauth2/consent?"+shown.Encode(), http.StatusFound)
 }
 
+// ConsentRequest is the user's answer to a pending authorization request.
+// ClientID and Scopes repeat what the consent page showed; everything else comes
+// from the stored request.
 type ConsentRequest struct {
-	ClientID            string   `json:"client_id"`
-	RedirectURI         string   `json:"redirect_uri"`
-	Scopes              []string `json:"scopes"`
-	CodeChallenge       string   `json:"code_challenge"`
-	CodeChallengeMethod string   `json:"code_challenge_method"`
-	Nonce               string   `json:"nonce"`
-	State               string   `json:"state"`
-	Approved            bool     `json:"approved"`
+	RequestID string   `json:"request_id"`
+	ClientID  string   `json:"client_id"`
+	Scopes    []string `json:"scopes"`
+	Approved  bool     `json:"approved"`
 }
 
 // Consent processes user consent POST /oauth2/consent
@@ -301,7 +328,13 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 	// Step-up MFA guard: if the user has a second factor, require a recent proof
 	// tied to their current session before approving third-party access.
 	if req.Approved && h.mfaSvc != nil && h.rdb != nil {
-		if h.mfaSvc.IsEnabled(r.Context(), claims.UserID) {
+		enabled, err := h.mfaSvc.IsEnabled(r.Context(), claims.UserID)
+		if err != nil {
+			slog.Error("consent refused: second factors could not be read", "user_id", claims.UserID, "error", err)
+			http.Error(w, `{"error":"mfa_unavailable"}`, http.StatusServiceUnavailable)
+			return
+		}
+		if enabled {
 			rt, rtErr := r.Cookie("refresh_token")
 			if rtErr != nil || !authmw.HasRecentMFACookie(r.Context(), h.rdb, claims.UserID, rt.Value) {
 				http.Error(w, `{"error":"mfa_required"}`, http.StatusForbidden)
@@ -310,20 +343,31 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Look up client and validate redirect_uri before using it in any redirect,
-	// including the denial path. Without this, a caller could supply an arbitrary
-	// redirect_uri and turn the denial response into an open redirect.
-	client, err := h.clientRepo.FindByClientID(r.Context(), req.ClientID)
+	pending, err := h.requests.Peek(r.Context(), req.RequestID)
+	if err == nil && !pending.answeredBy(claims, req.ClientID, req.Scopes) {
+		err = ErrAuthRequestInvalid
+	}
+	if err != nil {
+		writeAuthRequestError(w, err)
+		return
+	}
+
+	// The client may have changed since the request was checked.
+	client, err := h.clientRepo.FindByClientID(r.Context(), pending.ClientID)
 	if err != nil {
 		http.Error(w, `{"error":"invalid_client"}`, http.StatusUnauthorized)
 		return
 	}
-	if !client.ValidateRedirectURI(req.RedirectURI) {
+	if !client.ValidateRedirectURI(pending.RedirectURI) {
 		http.Error(w, `{"error":"invalid_redirect_uri"}`, http.StatusBadRequest)
 		return
 	}
 
 	if !req.Approved {
+		if err := h.requests.Consume(r.Context(), req.RequestID); err != nil {
+			writeAuthRequestError(w, err)
+			return
+		}
 		h.logAudit(r.Context(), audit.Entry{
 			UserID:    &claims.UserID,
 			Action:    "oidc.consent_denied",
@@ -332,11 +376,11 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 			UserAgent: r.Header.Get("User-Agent"),
 			Metadata:  map[string]any{"client_id": req.ClientID},
 		})
-		parsed, _ := url.Parse(req.RedirectURI)
+		parsed, _ := url.Parse(pending.RedirectURI)
 		q := parsed.Query()
 		q.Set("error", "access_denied")
-		if req.State != "" {
-			q.Set("state", req.State)
+		if pending.State != "" {
+			q.Set("state", pending.State)
 		}
 		parsed.RawQuery = q.Encode()
 		w.Header().Set("Content-Type", "application/json")
@@ -345,8 +389,14 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Validate scopes against client allowed scopes
-	if !client.ValidateScope(req.Scopes) {
+	if !client.ValidateScope(pending.Scopes) {
 		http.Error(w, `{"error":"invalid_scope"}`, http.StatusBadRequest)
+		return
+	}
+
+	// One consent, one code.
+	if err := h.requests.Consume(r.Context(), req.RequestID); err != nil {
+		writeAuthRequestError(w, err)
 		return
 	}
 
@@ -354,12 +404,12 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 	code, err := h.svc.CreateAuthCodeSession(
 		r.Context(),
 		claims.UserID,
-		req.ClientID,
-		req.RedirectURI,
-		req.Scopes,
-		req.CodeChallenge,
-		req.CodeChallengeMethod,
-		req.Nonce,
+		pending.ClientID,
+		pending.RedirectURI,
+		pending.Scopes,
+		pending.CodeChallenge,
+		pending.CodeChallengeMethod,
+		pending.Nonce,
 		claims.AuthenticatedAt(),
 	)
 	if err != nil {
@@ -379,16 +429,25 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 		Metadata:  map[string]any{"client_id": req.ClientID, "scopes": req.Scopes},
 	})
 
-	parsed, _ := url.Parse(req.RedirectURI)
+	parsed, _ := url.Parse(pending.RedirectURI)
 	q := parsed.Query()
 	q.Set("code", code)
-	if req.State != "" {
-		q.Set("state", req.State)
+	if pending.State != "" {
+		q.Set("state", pending.State)
 	}
 	parsed.RawQuery = q.Encode()
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{"redirect_url": parsed.String()})
+}
+
+func writeAuthRequestError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrAuthRequestInvalid) {
+		http.Error(w, `{"error":"invalid_authorization_request"}`, http.StatusBadRequest)
+		return
+	}
+	slog.Error("oidc authorization request not readable", "error", err)
+	http.Error(w, `{"error":"server_error"}`, http.StatusInternalServerError)
 }
 
 // Token handles code-to-token swap POST /oauth2/token
@@ -775,8 +834,24 @@ func (h *Handler) UpdateClient(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !validRedirectURIs(req.RedirectURIs) {
-		http.Error(w, `{"error":"invalid_redirect_uri"}`, http.StatusBadRequest)
-		return
+		// Addresses from before the rule may stay, so that the rest of the client
+		// can still be edited. They receive no codes, see ValidateRedirectURI.
+		current, err := h.clientRepo.FindByID(r.Context(), id)
+		if errors.Is(err, ErrClientNotFound) {
+			http.Error(w, `{"error":"not_found"}`, http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
+			return
+		}
+		added := slices.DeleteFunc(slices.Clone(req.RedirectURIs), func(uri string) bool {
+			return slices.Contains(current.RedirectURIs, uri)
+		})
+		if len(req.RedirectURIs) == 0 || (len(added) > 0 && !validRedirectURIs(added)) {
+			http.Error(w, `{"error":"invalid_redirect_uri"}`, http.StatusBadRequest)
+			return
+		}
 	}
 
 	client, err := h.clientRepo.Update(r.Context(), id, req.Name, req.RedirectURIs, req.AllowedScopes)

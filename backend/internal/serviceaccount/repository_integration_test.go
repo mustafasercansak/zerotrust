@@ -2,6 +2,7 @@ package serviceaccount
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -210,7 +211,7 @@ func TestSARepository_RotateSecret(t *testing.T) {
 		t.Fatalf("Create: %v", err)
 	}
 
-	updated, newSecret, err := repo.RotateSecret(ctx, sa.ID, false)
+	updated, newSecret, err := repo.RotateSecret(ctx, sa.ID, false, anyScopes)
 	if err != nil {
 		t.Fatalf("RotateSecret: %v", err)
 	}
@@ -253,7 +254,7 @@ func TestSARepository_RotateSecretRevokesTheOldOne(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
-	updated, _, err := repo.RotateSecret(ctx, sa.ID, true)
+	updated, _, err := repo.RotateSecret(ctx, sa.ID, true, anyScopes)
 	if err != nil {
 		t.Fatalf("RotateSecret: %v", err)
 	}
@@ -284,5 +285,57 @@ func TestSARepository_DPoPRequired(t *testing.T) {
 	got, err := repo.Get(ctx, sa.ID)
 	if err != nil || got.DPoPRequired || got.Name != "dpop-sa" {
 		t.Errorf("Get: %+v, %v", got, err)
+	}
+}
+
+func anyScopes([]string) error { return nil }
+
+// The scopes are widened while somebody rotates the secret: the check must see
+// the new scopes, or the reader of the secret gets permissions they do not hold.
+func TestSARepository_RotateSecretWaitsForAScopeChange(t *testing.T) {
+	repo, pool, ctx := setupSARepo(t)
+	defer pool.Close()
+	sa, secret, err := repo.Create(ctx, "rotate-race-sa", "", nil, nil, false)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	// What Update does, held open before the commit.
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `UPDATE service_accounts SET name = name WHERE id = $1`, sa.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO service_account_scopes (service_account_id, scope) VALUES ($1, 'users:delete')`, sa.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	refused := errors.New("refused")
+	done := make(chan error, 1)
+	go func() {
+		_, _, err := repo.RotateSecret(ctx, sa.ID, true, func(scopes []string) error {
+			if len(scopes) > 0 {
+				return refused
+			}
+			return nil
+		})
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("the rotation did not wait for the scope change: err=%v", err)
+	case <-time.After(2 * time.Second):
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; !errors.Is(err, refused) {
+		t.Errorf("err=%v want the refusal for the new scope", err)
+	}
+	got, err := repo.FindByClientID(ctx, sa.ClientID)
+	if err != nil || !repo.CheckSecret(got.ClientSecretHash, secret) {
+		t.Errorf("the secret changed although the rotation was refused: err=%v", err)
 	}
 }

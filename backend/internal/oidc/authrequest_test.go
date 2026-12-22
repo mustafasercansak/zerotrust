@@ -1,0 +1,161 @@
+package oidc
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/alicebob/miniredis/v2"
+	"github.com/redis/go-redis/v9"
+)
+
+func newRequestStore(t *testing.T) *AuthRequestStore {
+	t.Helper()
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	t.Cleanup(func() { rdb.Close() })
+	return NewAuthRequestStore(rdb)
+}
+
+// consentBody stores req as a pending request and returns the user's answer to it.
+func consentBody(t *testing.T, h *Handler, req AuthRequest, approved bool) []byte {
+	t.Helper()
+	id, err := h.requests.Save(context.Background(), &req)
+	if err != nil {
+		t.Fatalf("save request: %v", err)
+	}
+	body, err := json.Marshal(ConsentRequest{RequestID: id, ClientID: req.ClientID, Scopes: req.Scopes, Approved: approved})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return body
+}
+
+func (f *accessFixture) answer(t *testing.T, token string, req ConsentRequest) (int, string) {
+	t.Helper()
+	body, _ := json.Marshal(req)
+	r := httptest.NewRequest(http.MethodPost, "/api/v1/oauth2/consent", bytes.NewReader(body))
+	r.AddCookie(&http.Cookie{Name: "access_token", Value: token})
+	rr := httptest.NewRecorder()
+	f.h.Consent(rr, r)
+	return rr.Code, rr.Body.String()
+}
+
+// A client that asks for a new sign-in must get one: nothing in the address can
+// declare an older sign-in to be the new one.
+func TestAuthorize_ReauthenticationCannotBeClaimedByTheClient(t *testing.T) {
+	f := newAccessFixture(t)
+	old := f.sessionToken(t, time.Now().Add(-10*time.Minute))
+	for _, claim := range []string{"&reauth_after=1", "&reauth=1"} {
+		if loc := f.authorize(t, authorizeURL+"&prompt=login"+claim, old); loc.Path != "/auth/login" {
+			t.Errorf("%s: sent to %s, want the login page", claim, loc.Path)
+		}
+	}
+
+	back := f.authorize(t, authorizeURL+"&prompt=login", old).Query().Get("redirect_to")
+	signedInAgain := f.sessionToken(t, time.Now())
+	if loc := f.authorize(t, back+"&nonce=other", signedInAgain); loc.Path != "/auth/login" {
+		t.Errorf("sign-in counted for a different request: sent to %s", loc.Path)
+	}
+	if loc := f.authorize(t, back, signedInAgain); loc.Path != "/oauth2/consent" {
+		t.Fatalf("after the sign-in: sent to %s, want the consent page", loc.Path)
+	}
+	if loc := f.authorize(t, back, signedInAgain); loc.Path != "/auth/login" {
+		t.Errorf("one sign-in counted twice: sent to %s", loc.Path)
+	}
+}
+
+// The consent answers the request that the authorize endpoint checked. It cannot
+// be made up, changed, answered by somebody else or with an older sign-in.
+func TestConsent_AnswersOnlyTheCheckedRequest(t *testing.T) {
+	f := newAccessFixture(t)
+	clients := &openIDClientRepo{stubClientRepo{redirectURIs: []string{"http://localhost/cb"}}}
+	f.svc.clientRepo, f.h.clientRepo = clients, clients
+	signedIn := time.Now().Add(-time.Minute)
+	token := f.sessionToken(t, signedIn)
+
+	loc := f.authorize(t, authorizeURL+"&scope=openid&state=s1&max_age=300", token)
+	id := loc.Query().Get("request_id")
+	if loc.Path != "/oauth2/consent" || id == "" {
+		t.Fatalf("sent to %s", loc)
+	}
+	good := ConsentRequest{RequestID: id, ClientID: "stub-client", Scopes: []string{"openid"}, Approved: true}
+
+	refuse := func(name, token string, req ConsentRequest) {
+		t.Helper()
+		if code, body := f.answer(t, token, req); code != http.StatusBadRequest || !strings.Contains(body, "invalid_authorization_request") {
+			t.Errorf("%s: status=%d body=%s", name, code, body)
+		}
+	}
+	changed := good
+	changed.RequestID = ""
+	refuse("no request", token, changed)
+	changed.RequestID = "made-up"
+	refuse("unknown request", token, changed)
+	changed = good
+	changed.ClientID = "other-client"
+	refuse("other client shown", token, changed)
+	changed = good
+	changed.Scopes = nil
+	refuse("other scopes shown", token, changed)
+	refuse("older sign-in", f.sessionToken(t, signedIn.Add(-time.Hour)), good)
+	f.user.ID = "u2"
+	refuse("other user", f.sessionToken(t, signedIn), good)
+	f.user.ID = "u1"
+
+	code, body := f.answer(t, token, good)
+	if code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", code, body)
+	}
+	var out map[string]string
+	if err := json.Unmarshal([]byte(body), &out); err != nil {
+		t.Fatal(err)
+	}
+	target, _ := url.Parse(out["redirect_url"])
+	if target.Query().Get("state") != "s1" {
+		t.Errorf("redirect_url=%s", target)
+	}
+	if _, err := f.svc.ExchangeCode(context.Background(), target.Query().Get("code"), "stub-client", "", "http://localhost/cb", pkceVerifier); err != nil {
+		t.Errorf("the code does not carry the PKCE challenge of the request: %v", err)
+	}
+	refuse("second answer", token, good)
+}
+
+// A client without a secret proves nothing by sending one, so it needs PKCE.
+func TestPublicClient_NeedsPKCE(t *testing.T) {
+	f := newAccessFixture(t)
+	target := strings.Split(authorizeURL, "&code_challenge=")[0] + "&state=s1"
+	loc := f.authorize(t, target, f.sessionToken(t, time.Now()))
+	if loc.Host != "localhost" || loc.Query().Get("error") != "invalid_request" || loc.Query().Get("state") != "s1" {
+		t.Errorf("authorize without code_challenge: sent to %s", loc)
+	}
+
+	err := f.codes.Save(context.Background(), &AuthCodeSession{
+		Code: "no-pkce", UserID: f.user.ID, ClientID: "client", RedirectURI: "http://localhost/cb", AuthTime: time.Now(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.ExchangeCode(context.Background(), "no-pkce", "client", "made-up-secret", "http://localhost/cb", ""); err != ErrInvalidGrant {
+		t.Errorf("err=%v want ErrInvalidGrant", err)
+	}
+}
+
+// Addresses stored before the redirect rule existed must not receive codes.
+func TestAuthorize_RefusesAStoredUnsafeRedirectURI(t *testing.T) {
+	f := newAccessFixture(t)
+	f.h.clientRepo = &stubClientRepo{redirectURIs: []string{"http://app.example.com/cb"}}
+	target := strings.Replace(authorizeURL, url.QueryEscape("http://localhost/cb"), url.QueryEscape("http://app.example.com/cb"), 1)
+	req := httptest.NewRequest(http.MethodGet, target, nil)
+	req.AddCookie(&http.Cookie{Name: "access_token", Value: f.sessionToken(t, time.Now())})
+	rr := httptest.NewRecorder()
+	f.h.Authorize(rr, req)
+	if rr.Code != http.StatusBadRequest || !strings.Contains(rr.Body.String(), "invalid_redirect_uri") {
+		t.Errorf("status=%d body=%s location=%s", rr.Code, rr.Body.String(), rr.Header().Get("Location"))
+	}
+}

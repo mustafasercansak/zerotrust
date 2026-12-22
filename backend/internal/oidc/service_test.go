@@ -39,8 +39,8 @@ func (m *mockUserReader) SetActive(ctx context.Context, userID string, active bo
 	return nil
 }
 
-func (m *mockUserReader) BulkSetActive(_ context.Context, userIDs []string, active bool) error {
-	return nil
+func (m *mockUserReader) BulkSetActive(_ context.Context, userIDs []string, active bool) (map[string]bool, error) {
+	return nil, nil
 }
 func (m *mockUserReader) UpdateProfile(ctx context.Context, id, fn, ln string) (*user.User, error) {
 	return nil, nil
@@ -48,7 +48,8 @@ func (m *mockUserReader) UpdateProfile(ctx context.Context, id, fn, ln string) (
 func (m *mockUserReader) GetPermissions(ctx context.Context, userID string) ([]string, error) {
 	return nil, nil
 }
-func (m *mockUserReader) UpdatePassword(ctx context.Context, userID, passwordHash string) error {
+func (m *mockUserReader) UpdatePassword(context.Context, string, string, string) error { return nil }
+func (m *mockUserReader) UpgradePasswordHash(context.Context, string, string, string) error {
 	return nil
 }
 func (m *mockUserReader) AssignRoleByName(ctx context.Context, userID, roleName string) error {

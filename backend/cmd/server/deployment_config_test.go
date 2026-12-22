@@ -38,7 +38,7 @@ var (
 	nginxLocationRE  = regexp.MustCompile(`(?m)^\s*location\s+(?:(=|~\*|~|\^~)\s+)?(\S+)\s*\{([^{}]*)\}`)
 	nginxProxyPassRE = regexp.MustCompile(`proxy_pass\s+([^;\s]+)\s*;`)
 	nginxListenRE    = regexp.MustCompile(`(?m)^\s*listen\s+(\d+)`)
-	composeVarRE     = regexp.MustCompile(`\$\{(\w+)(?::-([^}]*))?\}`)
+	composeVarRE     = regexp.MustCompile(`\$\{(\w+)(?::[-?]([^}]*))?\}`)
 )
 
 func parseNginxLocations(conf string) []nginxLocation {
@@ -214,6 +214,10 @@ func TestProductionComposeBootsWithProductionGuards(t *testing.T) {
 		t.Errorf("OIDC issuer=%q, want the public origin %q", cfg.OIDCIssuerURL, hostEnv["PUBLIC_ORIGIN"])
 	}
 
+	if cfg.DPoPExpectedOrigin != hostEnv["PUBLIC_ORIGIN"] {
+		t.Errorf("DPoP origin=%q, want the public origin %q", cfg.DPoPExpectedOrigin, hostEnv["PUBLIC_ORIGIN"])
+	}
+
 	// A DEV_MODE=true left in infra/.env must not reach production.
 	hostEnv["DEV_MODE"] = "true"
 	applyCompose()
@@ -242,7 +246,28 @@ func TestLoadConfig_RequiresOIDCIssuerOutsideDevMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("loadConfig in DEV_MODE: %v", err)
 	}
+	if cfg.DPoPExpectedOrigin != "" {
+		t.Errorf("development DPoP origin=%q want none", cfg.DPoPExpectedOrigin)
+	}
 	if cfg.OIDCIssuerURL != "http://localhost:8080" {
 		t.Fatalf("development issuer=%q want http://localhost:8080", cfg.OIDCIssuerURL)
+	}
+}
+
+// Without PUBLIC_ORIGIN compose must stop: a localhost issuer would be signed into
+// every token of a real deployment.
+func TestProductionComposeRequiresThePublicOrigin(t *testing.T) {
+	required := 0
+	for key, value := range composeBackendEnv(t, composeProd) {
+		if !strings.Contains(value, "PUBLIC_ORIGIN") {
+			continue
+		}
+		required++
+		if !strings.HasPrefix(value, "${PUBLIC_ORIGIN:?") {
+			t.Errorf("%s=%s has a default for PUBLIC_ORIGIN", key, value)
+		}
+	}
+	if required == 0 {
+		t.Error("PUBLIC_ORIGIN is not used")
 	}
 }

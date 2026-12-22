@@ -1,6 +1,6 @@
 # System Settings Reference
 
-System settings are runtime-configurable key-value pairs stored in the `system_settings` PostgreSQL table. They take effect without a server restart (the settings cache is invalidated on write).
+System settings are runtime-configurable key-value pairs stored in the `system_settings` PostgreSQL table. They take effect without a server restart (the settings cache takes over a written value; other server instances follow within a minute).
 
 Admin users can view and modify settings via the admin panel or the API:
 
@@ -26,8 +26,8 @@ All values are stored as text strings. The type column below indicates how the v
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `password_complexity` | string | `low` | Password complexity requirement. Accepted values: `low` (8+ chars), `medium` (8+ chars, a letter and a digit or symbol), `strong` (8+ chars, mixed case, digit, symbol). Enforced on registration, password change, and password reset. Passwords of accounts created by an administrator always follow `strong`. |
-| `max_login_attempts` | integer | `5` | Number of failed attempts from one client address before the first progressive lockout (1 minute) for that address. Subsequent failures escalate to 5 and then 30 minutes. Ten times this number over all addresses locks the account for everybody. |
-| `global_mfa_required` | boolean | `false` | When `true`, every user must complete MFA on login regardless of whether risk-based auth is enabled. Users without a second factor receive a code by email and set up TOTP with it before they can proceed, so email delivery must work. |
+| `max_login_attempts` | integer | `5` | Number of failed attempts from one client address before the first progressive lockout (1 minute) for that address. Subsequent failures escalate to 5 and then 30 minutes. Ten times this number over all addresses locks the account everywhere except at addresses from which a login was completed in the last 30 days. |
+| `global_mfa_required` | boolean | `false` | When `true`, every user must complete MFA on login regardless of whether risk-based auth is enabled. Users without a second factor receive a code by email and set up TOTP with it before they can proceed, so email delivery must work. With `MFA_ENABLED=false` such users cannot sign in at all (`503 mfa_enrollment_unavailable`). |
 
 ---
 
@@ -62,7 +62,7 @@ When either allowlist is non-empty, logins from sources not on the list are reje
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `ip_allowlist` | string | _(empty)_ | Comma-separated list of allowed CIDR ranges (e.g., `10.0.0.0/8,203.0.113.0/24`). Empty = no restriction. A list without the address of the administrator who saves it is refused (`409 would_lock_out_caller`). |
-| `country_allowlist` | string | _(empty)_ | Comma-separated list of allowed two-letter ISO 3166-1 alpha-2 country codes (e.g., `TR,DE,US`). Empty = no restriction. Requires a valid GeoIP database (`GEOIP_DB_PATH`). A list that excludes the administrator who saves it is refused (`409 would_lock_out_caller`). |
+| `country_allowlist` | string | _(empty)_ | Comma-separated list of allowed two-letter ISO 3166-1 alpha-2 country codes (e.g., `TR,DE,US`). Empty = no restriction. Requires a valid GeoIP database (`GEOIP_DB_PATH`): a public address whose country is unknown is refused, so without the database only private addresses and `INTERNAL_NETWORKS` get in. A list that excludes the administrator who saves it is refused (`409 would_lock_out_caller`). |
 
 ---
 

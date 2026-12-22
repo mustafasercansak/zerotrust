@@ -136,7 +136,7 @@ func TestRegisterThenLogin(t *testing.T) {
 	cred := vwa.NewCredential(vwa.KeyTypeEC2)
 
 	// --- Registration ---
-	if svc.HasCredentials(ctx, userID) {
+	if has, err := svc.HasCredentials(ctx, userID); err != nil || has {
 		t.Fatal("expected no credentials before registration")
 	}
 	optsJSON, err := svc.BeginRegistration(ctx, userID, "user@example.com", "User")
@@ -153,7 +153,7 @@ func TestRegisterThenLogin(t *testing.T) {
 	}
 	authenticator.AddCredential(cred)
 
-	if !svc.HasCredentials(ctx, userID) {
+	if has, err := svc.HasCredentials(ctx, userID); err != nil || !has {
 		t.Fatal("expected credentials after registration")
 	}
 	metas, err := svc.ListCredentials(ctx, userID)
@@ -162,7 +162,7 @@ func TestRegisterThenLogin(t *testing.T) {
 	}
 
 	// --- Login ---
-	loginOptsJSON, err := svc.BeginLogin(ctx, userID, "user@example.com", "User")
+	loginOptsJSON, err := svc.BeginLogin(ctx, userID, "user@example.com", "User", "test")
 	if err != nil {
 		t.Fatalf("BeginLogin: %v", err)
 	}
@@ -171,7 +171,7 @@ func TestRegisterThenLogin(t *testing.T) {
 		t.Fatalf("ParseAssertionOptions: %v", err)
 	}
 	asrResponse := vwa.CreateAssertionResponse(rp, authenticator, cred, *asrOpts)
-	if err := svc.FinishLogin(ctx, userID, "user@example.com", "User", []byte(asrResponse)); err != nil {
+	if err := svc.FinishLogin(ctx, userID, "user@example.com", "User", "test", []byte(asrResponse)); err != nil {
 		t.Fatalf("FinishLogin: %v", err)
 	}
 
@@ -180,7 +180,7 @@ func TestRegisterThenLogin(t *testing.T) {
 	if err := svc.DeleteCredential(ctx, credID, userID); err != nil {
 		t.Fatalf("DeleteCredential: %v", err)
 	}
-	if svc.HasCredentials(ctx, userID) {
+	if has, err := svc.HasCredentials(ctx, userID); err != nil || has {
 		t.Fatal("expected no credentials after delete")
 	}
 	_ = store
@@ -188,7 +188,7 @@ func TestRegisterThenLogin(t *testing.T) {
 
 func TestBeginLogin_NoCredentials(t *testing.T) {
 	svc, _ := newTestService(t)
-	_, err := svc.BeginLogin(context.Background(), uuid.NewString(), "u@example.com", "U")
+	_, err := svc.BeginLogin(context.Background(), uuid.NewString(), "u@example.com", "U", "test")
 	if !errors.Is(err, ErrNoCredentials) {
 		t.Fatalf("expected ErrNoCredentials, got %v", err)
 	}
@@ -344,16 +344,16 @@ func TestFinishLogin_SessionSingleUse(t *testing.T) {
 	}
 	authenticator.AddCredential(cred)
 
-	loginOptsJSON, _ := svc.BeginLogin(ctx, userID, "u@example.com", "U")
+	loginOptsJSON, _ := svc.BeginLogin(ctx, userID, "u@example.com", "U", "test")
 	asrOpts, _ := vwa.ParseAssertionOptions(string(loginOptsJSON))
 	asrResponse := vwa.CreateAssertionResponse(rp, authenticator, cred, *asrOpts)
 
-	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", []byte(asrResponse)); err != nil {
+	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", "test", []byte(asrResponse)); err != nil {
 		t.Fatalf("first FinishLogin: %v", err)
 	}
 	// The ceremony session is single-use; replaying the same assertion fails
 	// because the stored session was consumed.
-	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", []byte(asrResponse)); !errors.Is(err, ErrSessionNotFound) {
+	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", "test", []byte(asrResponse)); !errors.Is(err, ErrSessionNotFound) {
 		t.Fatalf("expected ErrSessionNotFound on replay, got %v", err)
 	}
 }
@@ -389,20 +389,20 @@ func TestFinishLogin_CloneWarningRejected(t *testing.T) {
 
 	// First login at counter 5 succeeds and stores signCount=5.
 	cred.Counter = 5
-	loginOptsJSON, _ := svc.BeginLogin(ctx, userID, "u@example.com", "U")
+	loginOptsJSON, _ := svc.BeginLogin(ctx, userID, "u@example.com", "U", "test")
 	asrOpts, _ := vwa.ParseAssertionOptions(string(loginOptsJSON))
 	asrResponse := vwa.CreateAssertionResponse(rp, authenticator, cred, *asrOpts)
-	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", []byte(asrResponse)); err != nil {
+	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", "test", []byte(asrResponse)); err != nil {
 		t.Fatalf("first FinishLogin: %v", err)
 	}
 
 	// A cloned authenticator signs at counter 3 — a regression against the
 	// stored counter — and must be rejected.
 	cred.Counter = 3
-	loginOptsJSON2, _ := svc.BeginLogin(ctx, userID, "u@example.com", "U")
+	loginOptsJSON2, _ := svc.BeginLogin(ctx, userID, "u@example.com", "U", "test")
 	asrOpts2, _ := vwa.ParseAssertionOptions(string(loginOptsJSON2))
 	asrResponse2 := vwa.CreateAssertionResponse(rp, authenticator, cred, *asrOpts2)
-	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", []byte(asrResponse2)); !errors.Is(err, ErrCredentialCloneDetected) {
+	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", "test", []byte(asrResponse2)); !errors.Is(err, ErrCredentialCloneDetected) {
 		t.Fatalf("expected ErrCredentialCloneDetected, got %v", err)
 	}
 }
@@ -433,7 +433,7 @@ func TestBeginRegistration_InvalidUserID(t *testing.T) {
 
 func TestBeginLogin_InvalidUserID(t *testing.T) {
 	svc, _ := newTestService(t)
-	if _, err := svc.BeginLogin(context.Background(), "not-a-uuid", "u@example.com", "U"); err == nil {
+	if _, err := svc.BeginLogin(context.Background(), "not-a-uuid", "u@example.com", "test", "U"); err == nil {
 		t.Fatal("expected an error for a non-UUID userID")
 	}
 }
@@ -496,10 +496,10 @@ func TestFinishLogin_MalformedBody(t *testing.T) {
 	}
 	authenticator.AddCredential(cred)
 
-	if _, err := svc.BeginLogin(ctx, userID, "u@example.com", "U"); err != nil {
+	if _, err := svc.BeginLogin(ctx, userID, "u@example.com", "U", "test"); err != nil {
 		t.Fatalf("BeginLogin: %v", err)
 	}
-	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", []byte(`{"not":"an assertion"}`)); err == nil {
+	if err := svc.FinishLogin(ctx, userID, "u@example.com", "U", "test", []byte(`{"not":"an assertion"}`)); err == nil {
 		t.Fatal("expected an error for a malformed assertion body")
 	}
 }
@@ -640,3 +640,42 @@ func TestRenameCredential(t *testing.T) {
 	}
 }
 
+
+// A login and a confirmation of the same user run side by side: neither may use
+// up or answer the other.
+func TestFinishLogin_CeremoniesAreSeparate(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	userID := uuid.NewString()
+
+	rp := vwa.RelyingParty{ID: "localhost", Name: "ZeroTrust", Origin: "http://localhost:3000"}
+	authenticator := vwa.NewAuthenticator()
+	cred := vwa.NewCredential(vwa.KeyTypeEC2)
+	optsJSON, _ := svc.BeginRegistration(ctx, userID, "u@example.com", "U")
+	attOpts, _ := vwa.ParseAttestationOptions(string(optsJSON))
+	attResponse := vwa.CreateAttestationResponse(rp, authenticator, cred, *attOpts)
+	if err := svc.FinishRegistration(ctx, userID, "u@example.com", "U", "k", []byte(attResponse)); err != nil {
+		t.Fatalf("FinishRegistration: %v", err)
+	}
+	authenticator.AddCredential(cred)
+
+	begin := func(ceremony string) []byte {
+		raw, err := svc.BeginLogin(ctx, userID, "", "", ceremony)
+		if err != nil {
+			t.Fatalf("BeginLogin %s: %v", ceremony, err)
+		}
+		opts, _ := vwa.ParseAssertionOptions(string(raw))
+		return []byte(vwa.CreateAssertionResponse(rp, authenticator, cred, *opts))
+	}
+	login := begin("login:a")
+	confirmation := begin("step-up:1")
+	if err := svc.FinishLogin(ctx, userID, "", "", "login:a", login); err != nil {
+		t.Errorf("login after a confirmation was started: %v", err)
+	}
+	if err := svc.FinishLogin(ctx, userID, "", "", "step-up:2", confirmation); !errors.Is(err, ErrSessionNotFound) {
+		t.Errorf("confirmation used in another session: err=%v", err)
+	}
+	if err := svc.FinishLogin(ctx, userID, "", "", "step-up:1", confirmation); err != nil {
+		t.Errorf("confirmation: %v", err)
+	}
+}

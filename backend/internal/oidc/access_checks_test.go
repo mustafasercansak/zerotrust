@@ -74,6 +74,7 @@ func newAccessFixture(t *testing.T) *accessFixture {
 		authSvc:      auth.NewService(userSvc, &mockSessionRepo{}, &testServiceAccountStore{}, rdb, ks, nil, f.settings),
 		issuer:       "https://issuer.example.com",
 		publicAppURL: "http://localhost:3000",
+		requests:     NewAuthRequestStore(rdb),
 	}
 	return f
 }
@@ -146,14 +147,12 @@ func TestAccessToken_DeactivatedUserIsRejected(t *testing.T) {
 
 // Signing a user out everywhere covers the access tokens and authorization
 // codes that external clients already hold.
-func TestAccessToken_RevokeAllForUserInvalidatesIssuedTokens(t *testing.T) {
+func TestAccessToken_SignOutEverywhereInvalidatesIssuedTokens(t *testing.T) {
 	f := newAccessFixture(t)
 	token := f.accessToken(t)
 	f.saveCode(t, "code-pending")
 
-	if err := f.refresh.RevokeAllForUser(context.Background(), f.user.ID); err != nil {
-		t.Fatalf("RevokeAllForUser: %v", err)
-	}
+	f.signOutEverywhere()
 	if code := f.userInfoStatus(token); code != http.StatusUnauthorized {
 		t.Errorf("userinfo status=%d want 401", code)
 	}
@@ -163,8 +162,81 @@ func TestAccessToken_RevokeAllForUserInvalidatesIssuedTokens(t *testing.T) {
 	if _, err := f.svc.ExchangeCode(context.Background(), "code-pending", "client", "", "http://localhost/cb", pkceVerifier); err != ErrInvalidGrant {
 		t.Errorf("code issued before the revocation: err=%v want ErrInvalidGrant", err)
 	}
-	if f.svc.revokedSince(context.Background(), f.user.ID, time.Now().Add(2*time.Second)) {
+	if f.user.SignedOutSince(time.Now().Add(2 * time.Second)) {
 		t.Error("tokens issued after the revocation must stay valid")
+	}
+}
+
+// signOutEverywhere does what the database part of a password reset does. Redis
+// is left alone, as if its cleanup had failed.
+func (f *accessFixture) signOutEverywhere() {
+	now := time.Now()
+	f.user.SessionsRevokedAt = &now
+}
+
+// A refresh token must die with the password even when Redis could not be
+// cleaned up, and so must one that was being rotated at that moment: it is saved
+// after the cleanup but belongs to the old grant.
+func TestRefreshToken_OldGrantsDoNotSurviveASignOut(t *testing.T) {
+	ctx := context.Background()
+	f := newAccessFixture(t)
+	refresh := func(token string) (*TokenResponse, error) {
+		return f.svc.ExchangeRefreshToken(ctx, token, "client", "", nil)
+	}
+	save := func(granted time.Time) string {
+		token, err := f.refresh.Save(ctx, &OIDCRefreshSession{
+			UserID: f.user.ID, ClientID: "client", Scopes: []string{"offline_access"}, AuthTime: granted, GrantedAt: granted,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return token
+	}
+
+	missed := save(time.Now().Add(-time.Hour))
+	rotated, err := refresh(save(time.Now().Add(-time.Hour)))
+	if err != nil {
+		t.Fatalf("refresh before the sign-out: %v", err)
+	}
+	f.signOutEverywhere()
+
+	if _, err := refresh(missed); err != ErrInvalidGrant {
+		t.Errorf("token missed by the cleanup: err=%v want ErrInvalidGrant", err)
+	}
+	if _, err := refresh(rotated.RefreshToken); err != ErrInvalidGrant {
+		t.Errorf("token rotated just before the sign-out: err=%v want ErrInvalidGrant", err)
+	}
+	if _, err := refresh(save(time.Now().Add(time.Second))); err != nil {
+		t.Errorf("grant given after the sign-out: %v", err)
+	}
+}
+
+// The code exchange hands the time of the grant on, not the time of the exchange.
+func TestExchangeCode_RefreshTokenKeepsTheGrantTime(t *testing.T) {
+	ctx := context.Background()
+	f := newAccessFixture(t)
+	granted := time.Now().Add(-2 * time.Minute)
+	if err := f.codes.Save(ctx, &AuthCodeSession{
+		Code: "code-offline", UserID: f.user.ID, ClientID: "client", RedirectURI: "http://localhost/cb",
+		Scopes: []string{"offline_access"}, CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256",
+		AuthTime: granted.Add(-time.Hour), IssuedAt: granted,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := f.svc.ExchangeCode(ctx, "code-offline", "client", "", "http://localhost/cb", pkceVerifier)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := f.svc.ExchangeRefreshToken(ctx, resp.RefreshToken, "client", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess, err := f.refresh.Peek(ctx, next.RefreshToken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.GrantedAt.Equal(granted) {
+		t.Errorf("granted_at=%v want %v", sess.GrantedAt, granted)
 	}
 }
 
@@ -201,7 +273,10 @@ func (f *accessFixture) sessionCookie(t *testing.T) *http.Cookie {
 
 func (f *accessFixture) consent(t *testing.T, clientInfo string) (int, string) {
 	t.Helper()
-	body, _ := json.Marshal(ConsentRequest{ClientID: "client", RedirectURI: "http://localhost/cb", Approved: true})
+	body := consentBody(t, f.h, AuthRequest{
+		UserID: f.user.ID, ClientID: "client", RedirectURI: "http://localhost/cb",
+		CodeChallenge: pkceChallenge, CodeChallengeMethod: "S256",
+	}, true)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/oauth2/consent", bytes.NewReader(body))
 	req.RemoteAddr = "10.0.0.5:1234"
 	if clientInfo != "" {
@@ -215,7 +290,7 @@ func (f *accessFixture) consent(t *testing.T, clientInfo string) (int, string) {
 
 func (f *accessFixture) authorizeLocation(t *testing.T) string {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodGet, "/oauth2/authorize?client_id=client&response_type=code&state=s1&redirect_uri=http://localhost/cb", nil)
+	req := httptest.NewRequest(http.MethodGet, "/oauth2/authorize?client_id=client&response_type=code&state=s1&redirect_uri=http://localhost/cb&code_challenge="+pkceChallenge, nil)
 	req.RemoteAddr = "10.0.0.5:1234"
 	req.AddCookie(f.sessionCookie(t))
 	rr := httptest.NewRecorder()

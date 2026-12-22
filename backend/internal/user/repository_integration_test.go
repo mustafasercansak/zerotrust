@@ -195,8 +195,24 @@ func TestRepositoryMutationsAndListFilters(t *testing.T) {
 		t.Fatalf("updated profile mismatch: %+v", updated)
 	}
 
-	if err := repo.UpdatePassword(ctx, u1.ID, "new-hash"); err != nil {
+	if err := repo.UpgradePasswordHash(ctx, u1.ID, u1.PasswordHash, "stronger-hash"); err != nil {
+		t.Fatalf("upgrade password hash failed: %v", err)
+	}
+	if u, err := repo.FindByID(ctx, u1.ID); err != nil || u.SessionsRevokedAt != nil {
+		t.Fatalf("an upgrade must not sign the user out: %+v err=%v", u, err)
+	}
+	if err := repo.UpdatePassword(ctx, u1.ID, "stronger-hash", "new-hash"); err != nil {
 		t.Fatalf("update password failed: %v", err)
+	}
+	if u, err := repo.FindByID(ctx, u1.ID); err != nil || u.SessionsRevokedAt == nil {
+		t.Fatalf("a password change must sign the user out: %+v err=%v", u, err)
+	}
+	// Both were checked against a password that is no longer the stored one.
+	if err := repo.UpgradePasswordHash(ctx, u1.ID, "stronger-hash", "late"); !errors.Is(err, ErrPasswordChanged) {
+		t.Fatalf("late upgrade: err=%v want ErrPasswordChanged", err)
+	}
+	if err := repo.UpdatePassword(ctx, u1.ID, "stronger-hash", "late"); !errors.Is(err, ErrPasswordChanged) {
+		t.Fatalf("late change: err=%v want ErrPasswordChanged", err)
 	}
 	byEmail, err := repo.FindByEmail(ctx, "alpha@example.com")
 	if err != nil {
@@ -385,5 +401,29 @@ func TestRepositoryListActiveSessionWindow(t *testing.T) {
 	}
 	if got := res.ActiveSessions[u.ID]; got != 1 {
 		t.Fatalf("active sessions in window=%d want=1", got)
+	}
+}
+
+func TestRepositoryBulkSetActiveReportsTheOldStatus(t *testing.T) {
+	repo, pool, ctx := setupUserRepository(t)
+	defer pool.Close()
+	ids := make([]string, 2)
+	for i, email := range []string{"bulk-a@example.com", "bulk-b@example.com"} {
+		if err := pool.QueryRow(ctx, `INSERT INTO users (email, password_hash, is_active) VALUES ($1, 'x', $2) RETURNING id::text`,
+			email, i == 0).Scan(&ids[i]); err != nil {
+			t.Fatalf("insert: %v", err)
+		}
+	}
+	const unknown = "00000000-0000-0000-0000-000000000001"
+	before, err := repo.BulkSetActive(ctx, append(ids, unknown), false)
+	if err != nil {
+		t.Fatalf("BulkSetActive: %v", err)
+	}
+	if len(before) != 2 || !before[ids[0]] || before[ids[1]] {
+		t.Errorf("before=%v want %s active and %s inactive", before, ids[0], ids[1])
+	}
+	var active int
+	if err := pool.QueryRow(ctx, `SELECT COUNT(*) FROM users WHERE is_active`).Scan(&active); err != nil || active != 0 {
+		t.Errorf("active users=%d err=%v", active, err)
 	}
 }

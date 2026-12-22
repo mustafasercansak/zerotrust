@@ -10,15 +10,16 @@ import (
 
 type upgradingUserReader struct {
 	waLoginUserReader
-	stored string
+	stored   string
+	replaced string // hash the new one was meant to replace
 }
 
 func (r *upgradingUserReader) CheckPassword(hash, password string) bool {
 	return bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 }
 
-func (r *upgradingUserReader) UpdatePassword(_ context.Context, _, hash string) error {
-	r.stored = hash
+func (r *upgradingUserReader) UpgradePasswordHash(_ context.Context, _, currentHash, newHash string) error {
+	r.replaced, r.stored = currentHash, newHash
 	return nil
 }
 
@@ -44,6 +45,10 @@ func TestLogin_UpgradesAWeakPasswordHash(t *testing.T) {
 	}
 	if cost, err := bcrypt.Cost([]byte(reader.stored)); err != nil || cost != 12 || !reader.CheckPassword(reader.stored, "right") {
 		t.Fatalf("stored hash: cost=%d err=%v", cost, err)
+	}
+	// Without it a reset that happened in the meantime would be undone.
+	if reader.replaced != string(weak) {
+		t.Errorf("the upgrade did not name the hash that was checked: %q", reader.replaced)
 	}
 	reader.u.PasswordHash, reader.stored = reader.stored, ""
 	if err := tryLogin(base, "right", "192.0.2.1"); err != nil || reader.stored != "" {

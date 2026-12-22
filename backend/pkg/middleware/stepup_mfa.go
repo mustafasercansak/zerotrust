@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -74,7 +75,12 @@ func RequireRecentMFA(mfa auth.MFAChecker, rdb *redis.Client, window time.Durati
 				writeError(w, http.StatusServiceUnavailable, "mfa_unavailable")
 				return
 			}
-			if !mfa.IsEnabled(r.Context(), claims.UserID) {
+			enabled, err := mfa.IsEnabled(r.Context(), claims.UserID)
+			if err != nil {
+				writeFactorsUnknown(w, claims.UserID, err)
+				return
+			}
+			if !enabled {
 				writeError(w, http.StatusForbidden, "mfa_required")
 				return
 			}
@@ -141,13 +147,25 @@ func RequireRecentMFAIfEnabled(mfa auth.MFAChecker, rdb *redis.Client, window ti
 				writeError(w, http.StatusServiceUnavailable, "mfa_unavailable")
 				return
 			}
-			if !mfa.IsEnabled(r.Context(), claims.UserID) {
+			enabled, err := mfa.IsEnabled(r.Context(), claims.UserID)
+			if err != nil {
+				writeFactorsUnknown(w, claims.UserID, err)
+				return
+			}
+			if !enabled {
 				next.ServeHTTP(w, r)
 				return
 			}
 			enforced(next).ServeHTTP(w, r)
 		})
 	}
+}
+
+// writeFactorsUnknown refuses a request whose user may or may not have a second
+// factor: passing it on would skip the confirmation.
+func writeFactorsUnknown(w http.ResponseWriter, userID string, err error) {
+	slog.Error("step-up refused: second factors could not be read", "user_id", userID, "error", err)
+	writeError(w, http.StatusServiceUnavailable, "mfa_unavailable")
 }
 
 // HasRecentMFACookie reports whether this refresh-token session has an active
@@ -174,7 +192,7 @@ func MarkRecentMFACookie(ctx context.Context, rdb *redis.Client, userID, refresh
 }
 
 func markRecentMFA(ctx context.Context, rdb *redis.Client, userID, sessionHash string, window time.Duration) error {
-	return rdb.Set(ctx, auth.RecentMFAKey(userID, sessionHash), "1", window).Err()
+	return auth.MarkRecentMFA(ctx, rdb, userID, sessionHash, window)
 }
 
 func hasRecentMFA(ctx context.Context, rdb *redis.Client, userID, sessionHash string) bool {
@@ -197,7 +215,7 @@ func refreshTokenFromCookie(r *http.Request) (string, error) {
 
 // PasskeyChecker reports whether a user has registered a passkey.
 type PasskeyChecker interface {
-	HasCredentials(ctx context.Context, userID string) bool
+	HasCredentials(ctx context.Context, userID string) (bool, error)
 }
 
 // StepUpFactors combines both kinds of second factor for the step-up checks: a
@@ -214,8 +232,22 @@ type stepUpFactors struct {
 
 var errTOTPDisabled = errors.New("totp_disabled")
 
-func (f *stepUpFactors) IsEnabled(ctx context.Context, userID string) bool {
-	return (f.totp != nil && f.totp.IsEnabled(ctx, userID)) || f.passkeys.HasCredentials(ctx, userID)
+// IsEnabled is certain as soon as one factor is found; otherwise both answers are
+// needed.
+func (f *stepUpFactors) IsEnabled(ctx context.Context, userID string) (bool, error) {
+	var totpErr error
+	if f.totp != nil {
+		enabled, err := f.totp.IsEnabled(ctx, userID)
+		if enabled && err == nil {
+			return true, nil
+		}
+		totpErr = err
+	}
+	registered, err := f.passkeys.HasCredentials(ctx, userID)
+	if registered && err == nil {
+		return true, nil
+	}
+	return false, errors.Join(totpErr, err)
 }
 
 func (f *stepUpFactors) Validate(ctx context.Context, userID, code string) bool {
@@ -233,9 +265,9 @@ func (f *stepUpFactors) Setup(ctx context.Context, userID, email, currentCode st
 	return f.totp.Setup(ctx, userID, email, currentCode)
 }
 
-func (f *stepUpFactors) VerifyAndEnable(ctx context.Context, userID, code string) error {
+func (f *stepUpFactors) VerifyAndEnable(ctx context.Context, userID, code, candidate string) error {
 	if f.totp == nil {
 		return errTOTPDisabled
 	}
-	return f.totp.VerifyAndEnable(ctx, userID, code)
+	return f.totp.VerifyAndEnable(ctx, userID, code, candidate)
 }

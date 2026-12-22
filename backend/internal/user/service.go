@@ -16,10 +16,11 @@ type store interface {
 	List(ctx context.Context, p ListParams) (ListResult, error)
 	SetRoles(ctx context.Context, userID string, roles []string) error
 	SetActive(ctx context.Context, userID string, active bool) error
-	BulkSetActive(ctx context.Context, userIDs []string, active bool) error
+	BulkSetActive(ctx context.Context, userIDs []string, active bool) (before map[string]bool, err error)
 	UpdateProfile(ctx context.Context, userID, firstName, lastName string) (*User, error)
 	GetPermissions(ctx context.Context, userID string) ([]string, error)
-	UpdatePassword(ctx context.Context, userID, passwordHash string) error
+	UpdatePassword(ctx context.Context, userID, currentHash, newHash string) error
+	UpgradePasswordHash(ctx context.Context, userID, currentHash, newHash string) error
 	AssignRoleByName(ctx context.Context, userID, roleName string) error
 	UpdateAvatar(ctx context.Context, userID, key string, size int) (*User, error)
 }
@@ -84,7 +85,7 @@ func (s *Service) SetActive(ctx context.Context, userID string, active bool) err
 	return s.repo.SetActive(ctx, userID, active)
 }
 
-func (s *Service) BulkSetActive(ctx context.Context, userIDs []string, active bool) error {
+func (s *Service) BulkSetActive(ctx context.Context, userIDs []string, active bool) (before map[string]bool, err error) {
 	return s.repo.BulkSetActive(ctx, userIDs, active)
 }
 
@@ -101,8 +102,12 @@ func (s *Service) GetPermissions(ctx context.Context, userID string) ([]string, 
 	return s.repo.GetPermissions(ctx, userID)
 }
 
-func (s *Service) UpdatePassword(ctx context.Context, userID, passwordHash string) error {
-	return s.repo.UpdatePassword(ctx, userID, passwordHash)
+func (s *Service) UpdatePassword(ctx context.Context, userID, currentHash, newHash string) error {
+	return s.repo.UpdatePassword(ctx, userID, currentHash, newHash)
+}
+
+func (s *Service) UpgradePasswordHash(ctx context.Context, userID, currentHash, newHash string) error {
+	return s.repo.UpgradePasswordHash(ctx, userID, currentHash, newHash)
 }
 
 // SeedAdmin creates the initial admin user with the admin role if the email doesn't exist.

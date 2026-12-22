@@ -22,9 +22,9 @@ type Handler struct {
 
 type mfaService interface {
 	Setup(ctx context.Context, userID, email, currentCode string) (otpAuthURL, secret string, recoveryCodes []string, err error)
-	VerifyAndEnable(ctx context.Context, userID, code string) error
+	VerifyAndEnable(ctx context.Context, userID, code, candidate string) error
 	Disable(ctx context.Context, userID, code string) error
-	IsEnabled(ctx context.Context, userID string) bool
+	IsEnabled(ctx context.Context, userID string) (bool, error)
 	Validate(ctx context.Context, userID, code string) bool
 	ValidateStepUp(ctx context.Context, userID, code string) bool
 	RegenerateRecoveryCodes(ctx context.Context, userID string) ([]string, error)
@@ -164,7 +164,7 @@ func (h *Handler) Verify(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "too_many_attempts")
 		return
 	}
-	if err := h.svc.VerifyAndEnable(r.Context(), claims.UserID, req.Code); err != nil {
+	if err := h.svc.VerifyAndEnable(r.Context(), claims.UserID, req.Code, ""); err != nil {
 		recordMFAFailure(r.Context(), h.rdb, verifyFailKey)
 		writeError(w, http.StatusBadRequest, "invalid_code")
 		return
@@ -231,7 +231,11 @@ func (h *Handler) Status(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	enabled := h.svc.IsEnabled(r.Context(), claims.UserID)
+	enabled, err := h.svc.IsEnabled(r.Context(), claims.UserID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error")
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]interface{}{"enabled": enabled, "supported": true})
 }

@@ -20,4 +20,13 @@ type User struct {
 	CreatedAt            time.Time `db:"created_at"`
 	UpdatedAt            time.Time `db:"updated_at"`
 	Roles                []string
+	// SessionsRevokedAt is when the user was last signed out everywhere, nil if
+	// never. Only FindByID fills it.
+	SessionsRevokedAt *time.Time `db:"sessions_revoked_at"`
+}
+
+// SignedOutSince reports whether the user was signed out everywhere at or after
+// issued, which makes anything issued then worthless.
+func (u *User) SignedOutSince(issued time.Time) bool {
+	return u.SessionsRevokedAt != nil && !issued.After(*u.SessionsRevokedAt)
 }

@@ -46,3 +46,21 @@ func TestClientHandlers_RefuseUnsafeRedirectURIs(t *testing.T) {
 		}
 	}
 }
+
+// A client registered before the rule existed can be renamed without first
+// losing its address; new unsafe addresses are still refused.
+func TestUpdateClient_KeepsAStoredUnsafeRedirectURI(t *testing.T) {
+	h := &Handler{clientRepo: &stubClientRepo{redirectURIs: []string{"http://old.example.com/cb"}}}
+	for body, want := range map[string]int{
+		`{"name":"n","redirect_uris":["http://old.example.com/cb"]}`:                               http.StatusOK,
+		`{"name":"n","redirect_uris":["http://old.example.com/cb","https://new.example.com/cb"]}`:  http.StatusOK,
+		`{"name":"n","redirect_uris":["http://old.example.com/cb","http://other.example.com/cb"]}`: http.StatusBadRequest,
+		`{"name":"n","redirect_uris":[]}`:                                                          http.StatusBadRequest,
+	} {
+		rr := httptest.NewRecorder()
+		h.UpdateClient(rr, setChiParam(httptest.NewRequest(http.MethodPatch, "/", strings.NewReader(body)), "id", "c1"))
+		if rr.Code != want {
+			t.Errorf("%s: status=%d want %d: %s", body, rr.Code, want, rr.Body.String())
+		}
+	}
+}

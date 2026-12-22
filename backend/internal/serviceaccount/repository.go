@@ -95,7 +95,7 @@ func (r *Repository) FindByClientID(ctx context.Context, clientID string) (*Serv
 		}
 		return nil, err
 	}
-	sa.Scopes, _ = r.getScopes(ctx, sa.ID)
+	sa.Scopes, _ = getScopes(ctx, r.db, sa.ID)
 	return sa, nil
 }
 
@@ -112,7 +112,7 @@ func (r *Repository) Get(ctx context.Context, id string) (*ServiceAccount, error
 		}
 		return nil, err
 	}
-	sa.Scopes, err = r.getScopes(ctx, sa.ID)
+	sa.Scopes, err = getScopes(ctx, r.db, sa.ID)
 	return sa, err
 }
 
@@ -310,8 +310,13 @@ func (r *Repository) allPermissions(ctx context.Context) (map[string]bool, error
 	return set, rows.Err()
 }
 
-func (r *Repository) getScopes(ctx context.Context, id string) ([]string, error) {
-	rows, err := r.db.Query(ctx, `SELECT scope FROM service_account_scopes WHERE service_account_id = $1 ORDER BY scope`, id)
+// querier is a pool or a transaction.
+type querier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+}
+
+func getScopes(ctx context.Context, db querier, id string) ([]string, error) {
+	rows, err := db.Query(ctx, `SELECT scope FROM service_account_scopes WHERE service_account_id = $1 ORDER BY scope`, id)
 	if err != nil {
 		return nil, err
 	}
@@ -343,12 +348,10 @@ func generateSecret() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-// Scopes returns the scopes of the account with the given row id.
-func (r *Repository) Scopes(ctx context.Context, id string) ([]string, error) {
-	return r.getScopes(ctx, id)
-}
-
-func (r *Repository) RotateSecret(ctx context.Context, id string, revokeOld bool) (*ServiceAccount, string, error) {
+// RotateSecret stores a new secret if authorize accepts the account's scopes.
+// Update changes the account row before the scopes, so the lock taken here keeps
+// the scopes as authorize saw them until the new secret is stored.
+func (r *Repository) RotateSecret(ctx context.Context, id string, revokeOld bool, authorize func(scopes []string) error) (*ServiceAccount, string, error) {
 	secret, err := generateSecret()
 	if err != nil {
 		return nil, "", err
@@ -364,13 +367,20 @@ func (r *Repository) RotateSecret(ctx context.Context, id string, revokeOld bool
 	}
 	defer tx.Rollback(ctx)
 
-	// Fetch current secret hash
+	// Lock the account and fetch the current secret hash
 	var currentHash string
-	err = tx.QueryRow(ctx, `SELECT client_secret_hash FROM service_accounts WHERE id = $1`, id).Scan(&currentHash)
+	err = tx.QueryRow(ctx, `SELECT client_secret_hash FROM service_accounts WHERE id = $1 FOR UPDATE`, id).Scan(&currentHash)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, "", ErrNotFound
 		}
+		return nil, "", err
+	}
+	scopes, err := getScopes(ctx, tx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	if err := authorize(scopes); err != nil {
 		return nil, "", err
 	}
 
@@ -394,11 +404,7 @@ func (r *Repository) RotateSecret(ctx context.Context, id string, revokeOld bool
 		return nil, "", err
 	}
 
-	// Fetch scopes to populate
-	sa.Scopes, err = r.getScopes(ctx, sa.ID)
-	if err != nil {
-		return nil, "", err
-	}
+	sa.Scopes = scopes
 
 	if err := tx.Commit(ctx); err != nil {
 		return nil, "", err

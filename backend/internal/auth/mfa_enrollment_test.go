@@ -98,6 +98,46 @@ func TestMFAEnroll_ThenChallengeCompletesTheLogin(t *testing.T) {
 	if pair, err := svc.MFAChallenge(context.Background(), token, "123456"); err != nil || pair == nil {
 		t.Fatalf("challenge: pair=%v err=%v", pair, err)
 	}
+	// Another setup may have replaced the pending secret since it was shown.
+	checker := svc.mfa.(*testAnomalyMFAChecker)
+	if len(checker.verified) != 1 || checker.verified[0] != TOTPCandidate("secret") {
+		t.Errorf("activated candidates=%v want only the one shown in this login", checker.verified)
+	}
+}
+
+// When the factor lookup fails nobody knows whether the password is enough.
+func TestLogin_UnknownFactorsRefuseTheLogin(t *testing.T) {
+	down := errors.New("database down")
+	login := func(svc *Service) (*LoginResult, error) {
+		return svc.Login(context.Background(), "user@example.com", "pw", "1.2.3.4", "ua", nil)
+	}
+	svc, _ := newLockoutService(t)
+	svc.users = &waLoginUserReader{u: &user.User{ID: "u1", Email: "user@example.com", IsActive: true}}
+
+	svc.mfa = &testAnomalyMFAChecker{enabledErr: down}
+	if res, err := login(svc); !errors.Is(err, down) {
+		t.Errorf("TOTP lookup failed: res=%+v err=%v want the lookup error", res, err)
+	}
+	svc.mfa = nil
+	svc.ConfigureWebAuthn(&fakeWebAuthnVerifier{hasCredsErr: down})
+	if res, err := login(svc); !errors.Is(err, down) {
+		t.Errorf("passkey lookup failed: res=%+v err=%v want the lookup error", res, err)
+	}
+}
+
+// Required MFA must not vanish because TOTP is switched off.
+func TestLogin_RequiredMFAWithoutTOTPModule(t *testing.T) {
+	svc, _ := newEnrollmentService(t)
+	svc.mfa = nil
+	res, err := svc.Login(context.Background(), "user@example.com", "pw", "1.2.3.4", "ua", nil)
+	if !errors.Is(err, ErrMFAEnrollmentUnavailable) {
+		t.Fatalf("no factor: res=%+v err=%v want ErrMFAEnrollmentUnavailable", res, err)
+	}
+	svc.ConfigureWebAuthn(&fakeWebAuthnVerifier{hasCreds: true})
+	res, err = svc.Login(context.Background(), "user@example.com", "pw", "1.2.3.4", "ua", nil)
+	if err != nil || !res.MFARequired || !res.WebAuthnEnabled {
+		t.Fatalf("a passkey should satisfy the requirement: res=%+v err=%v", res, err)
+	}
 }
 
 // The email step cannot be skipped by going straight to the challenge. The fake

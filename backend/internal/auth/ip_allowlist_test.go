@@ -124,9 +124,11 @@ func TestIsCountryAllowed_EmptyAllowlist(t *testing.T) {
 }
 
 func TestIsCountryAllowed_NilGeoIP(t *testing.T) {
-	// No GeoIP service = fail-open (can't resolve, allow)
-	if !isCountryAllowed("8.8.8.8", "US", nil) {
-		t.Error("nil geoip should fail-open")
+	if isCountryAllowed("8.8.8.8", "US", nil) {
+		t.Error("a public address passed the list although no country can be found")
+	}
+	if !isCountryAllowed("10.0.0.1", "US", nil) {
+		t.Error("a private address needs no country")
 	}
 }
 
@@ -178,9 +180,12 @@ func TestIsCountryAllowed_CaseInsensitive(t *testing.T) {
 
 func TestIsCountryAllowed_UnresolvablePublicIP(t *testing.T) {
 	g := newMockGeoIP()
-	// A public IP not in mock maps and no DB loaded → lookup error → fail-open
-	if !isCountryAllowed("5.5.5.5", "TR", g) {
-		t.Error("unresolvable public IP should fail-open")
+	// A public IP not in mock maps and no DB loaded → lookup error
+	if isCountryAllowed("5.5.5.5", "TR", g) {
+		t.Error("a public address without a known country passed the list")
+	}
+	if !isCountryAllowed("5.5.5.5", "", g) {
+		t.Error("without a list the country does not matter")
 	}
 }
 

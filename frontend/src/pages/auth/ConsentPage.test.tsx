@@ -43,12 +43,8 @@ describe("ConsentPage", () => {
 
   beforeEach(() => {
     mockSearchParams.delete("client_id");
-    mockSearchParams.delete("redirect_uri");
+    mockSearchParams.delete("request_id");
     mockSearchParams.delete("scope");
-    mockSearchParams.delete("state");
-    mockSearchParams.delete("code_challenge");
-    mockSearchParams.delete("code_challenge_method");
-    mockSearchParams.delete("nonce");
     vi.mocked(toast.error).mockClear();
     mockRunWithStepUp.mockClear();
     mockRunWithStepUp.mockImplementation(async (action: any) => action());
@@ -107,7 +103,7 @@ describe("ConsentPage", () => {
 
   it("handles approve authorization flow", async () => {
     mockSearchParams.set("client_id", "test-client");
-    mockSearchParams.set("redirect_uri", "http://localhost:3000/callback");
+    mockSearchParams.set("request_id", "request-1");
     mockSearchParams.set("scope", "openid");
 
     const submitConsentSpy = vi.spyOn(api, "submitConsent").mockResolvedValue({
@@ -124,13 +120,9 @@ describe("ConsentPage", () => {
 
     await waitFor(() => {
       expect(submitConsentSpy).toHaveBeenCalledWith({
+        request_id: "request-1",
         client_id: "test-client",
-        redirect_uri: "http://localhost:3000/callback",
         scopes: ["openid"],
-        code_challenge: "",
-        code_challenge_method: "",
-        nonce: "",
-        state: "",
         approved: true,
       });
       expect(window.location.href).toBe("http://localhost:3000/callback?code=foo");
@@ -139,7 +131,7 @@ describe("ConsentPage", () => {
 
   it("handles reject/cancel flow", async () => {
     mockSearchParams.set("client_id", "test-client");
-    mockSearchParams.set("redirect_uri", "http://localhost:3000/callback");
+    mockSearchParams.set("request_id", "request-1");
 
     const submitConsentSpy = vi.spyOn(api, "submitConsent").mockResolvedValue({
       redirect_url: "http://localhost:3000/callback?error=access_denied",
@@ -155,13 +147,9 @@ describe("ConsentPage", () => {
 
     await waitFor(() => {
       expect(submitConsentSpy).toHaveBeenCalledWith({
+        request_id: "request-1",
         client_id: "test-client",
-        redirect_uri: "http://localhost:3000/callback",
         scopes: [],
-        code_challenge: "",
-        code_challenge_method: "",
-        nonce: "",
-        state: "",
         approved: false,
       });
       expect(window.location.href).toBe("http://localhost:3000/callback?error=access_denied");
@@ -204,7 +192,7 @@ describe("ConsentPage", () => {
 
   it("performs MFA step-up when consent returns 403 mfa_required", async () => {
     mockSearchParams.set("client_id", "test-client");
-    mockSearchParams.set("redirect_uri", "http://localhost/cb");
+    mockSearchParams.set("request_id", "request-1");
     mockSearchParams.set("scope", "openid");
 
     const submitConsentSpy = vi.spyOn(api, "submitConsent")

@@ -15,6 +15,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"golang.org/x/crypto/bcrypt"
 
+	"github.com/zerotrust/backend/internal/auth"
 	appCrypto "github.com/zerotrust/backend/pkg/crypto"
 )
 
@@ -36,9 +37,10 @@ type SetupResult struct {
 // store is the persistence interface consumed by Service.
 // *Repository satisfies it; tests may supply a stub.
 type store interface {
-	IsEnabled(ctx context.Context, userID string) bool
+	IsEnabled(ctx context.Context, userID string) (bool, error)
 	UpsertPending(ctx context.Context, userID, pendingEnc string, pendingCodes []string) error
-	Enable(ctx context.Context, userID string) error
+	// Enable activates the pending secret only while it is still pendingEnc.
+	Enable(ctx context.Context, userID, pendingEnc string) error
 	Delete(ctx context.Context, userID string) error
 	SecretEnc(ctx context.Context, userID string) (string, error)
 	PendingSecretEnc(ctx context.Context, userID string) (string, error)
@@ -85,7 +87,11 @@ func (s *Service) markUsed(ctx context.Context, userID, code string) (used bool,
 // Setup generates a new TOTP secret and stores it as a *pending* candidate.
 // The active secret (and enabled_at) are untouched until VerifyAndEnable succeeds.
 func (s *Service) Setup(ctx context.Context, userID, email, currentCode string) (string, string, []string, error) {
-	if s.repo.IsEnabled(ctx, userID) {
+	enabled, err := s.repo.IsEnabled(ctx, userID)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if enabled {
 		if currentCode == "" {
 			return "", "", nil, errors.New("current_code_required")
 		}
@@ -132,16 +138,29 @@ func (s *Service) Setup(ctx context.Context, userID, email, currentCode string) 
 	return key.URL(), key.Secret(), rawCodes, nil
 }
 
-// VerifyAndEnable verifies a TOTP code and promoting the pending secret to active.
-func (s *Service) VerifyAndEnable(ctx context.Context, userID, code string) error {
-	secret, err := s.decryptPendingSecret(ctx, userID)
+// ErrSetupReplaced means a newer setup took the place of the one being verified.
+var ErrSetupReplaced = errors.New("setup_replaced")
+
+// VerifyAndEnable verifies a TOTP code and promotes the pending secret to active.
+// A user has one pending secret, and a later setup replaces it. candidate, from
+// auth.TOTPCandidate, names the secret this caller was shown; another one is
+// refused. An empty candidate accepts whichever secret is pending.
+func (s *Service) VerifyAndEnable(ctx context.Context, userID, code, candidate string) error {
+	pendingEnc, err := s.repo.PendingSecretEnc(ctx, userID)
 	if err != nil {
 		return err
+	}
+	secret, err := s.decryptHex(pendingEnc)
+	if err != nil {
+		return err
+	}
+	if candidate != "" && candidate != auth.TOTPCandidate(secret) {
+		return ErrSetupReplaced
 	}
 	if !totp.Validate(code, secret) {
 		return errors.New("invalid_code")
 	}
-	return s.repo.Enable(ctx, userID)
+	return s.repo.Enable(ctx, userID, pendingEnc)
 }
 
 // Disable removes TOTP from the user's account after verifying their current code.
@@ -167,7 +186,11 @@ func (s *Service) Disable(ctx context.Context, userID, code string) error {
 
 // RegenerateRecoveryCodes invalidates current recovery codes and generates a set of 8 new ones.
 func (s *Service) RegenerateRecoveryCodes(ctx context.Context, userID string) ([]string, error) {
-	if !s.repo.IsEnabled(ctx, userID) {
+	enabled, err := s.repo.IsEnabled(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+	if !enabled {
 		return nil, errors.New("mfa_disabled")
 	}
 
@@ -184,7 +207,7 @@ func (s *Service) RegenerateRecoveryCodes(ctx context.Context, userID string) ([
 }
 
 // IsEnabled satisfies auth.MFAChecker.
-func (s *Service) IsEnabled(ctx context.Context, userID string) bool {
+func (s *Service) IsEnabled(ctx context.Context, userID string) (bool, error) {
 	return s.repo.IsEnabled(ctx, userID)
 }
 
@@ -245,14 +268,6 @@ func (s *Service) validate(ctx context.Context, userID, code string, failClosed 
 
 func (s *Service) decryptSecret(ctx context.Context, userID string) (string, error) {
 	encHex, err := s.repo.SecretEnc(ctx, userID)
-	if err != nil {
-		return "", err
-	}
-	return s.decryptHex(encHex)
-}
-
-func (s *Service) decryptPendingSecret(ctx context.Context, userID string) (string, error) {
-	encHex, err := s.repo.PendingSecretEnc(ctx, userID)
 	if err != nil {
 		return "", err
 	}

@@ -70,13 +70,13 @@ func splitEntries(s string) []string {
 // allowlist (comma- or newline-separated ISO 3166-1 alpha-2 codes, e.g. "TR,US").
 // Rules:
 //   - Empty allowlist → allow all.
-//   - nil geoip service → allow (can't resolve, fail-open).
 //   - Unreadable address → refuse.
 //   - Private / loopback IPs and INTERNAL_NETWORKS → always allow.
-//   - GeoIP lookup failure → allow (unknown public IP, fail-open).
+//   - Unknown country (no database, or no entry for the address) → refuse: the
+//     list names who may come in, and nothing shows that this address may.
 //   - Comparison is case-insensitive.
 func isCountryAllowed(ipStr, allowlist string, g *geoip.Service) bool {
-	if strings.TrimSpace(allowlist) == "" || g == nil {
+	if strings.TrimSpace(allowlist) == "" {
 		return true
 	}
 
@@ -84,13 +84,16 @@ func isCountryAllowed(ipStr, allowlist string, g *geoip.Service) bool {
 	if ip == nil {
 		return false // no readable address, like the IP allowlist
 	}
+	if g == nil {
+		return ip.IsLoopback() || ip.IsPrivate()
+	}
 	if g.IsInternal(ip) {
 		return true // Docker / LAN always passes
 	}
 
 	loc, err := g.Lookup(ip.String())
 	if err != nil || loc == nil || loc.CountryCode == "" {
-		return true // unresolvable → fail-open
+		return false
 	}
 
 	code := strings.ToUpper(loc.CountryCode)

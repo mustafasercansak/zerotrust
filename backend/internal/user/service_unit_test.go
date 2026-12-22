@@ -113,8 +113,8 @@ func (f *fakeStore) SetActive(_ context.Context, userID string, active bool) err
 	return f.setActiveErr
 }
 
-func (f *fakeStore) BulkSetActive(_ context.Context, userIDs []string, active bool) error {
-	return nil
+func (f *fakeStore) BulkSetActive(_ context.Context, userIDs []string, active bool) (map[string]bool, error) {
+	return nil, nil
 }
 
 func (f *fakeStore) UpdateProfile(_ context.Context, userID, firstName, lastName string) (*User, error) {
@@ -135,9 +135,15 @@ func (f *fakeStore) GetPermissions(_ context.Context, userID string) ([]string, 
 	return f.permissions, nil
 }
 
-func (f *fakeStore) UpdatePassword(_ context.Context, userID, passwordHash string) error {
+func (f *fakeStore) UpdatePassword(_ context.Context, userID, _, newHash string) error {
 	f.updatePasswordUserID = userID
-	f.updatePasswordHash = passwordHash
+	f.updatePasswordHash = newHash
+	return f.updatePasswordErr
+}
+
+func (f *fakeStore) UpgradePasswordHash(_ context.Context, userID, _, newHash string) error {
+	f.updatePasswordUserID = userID
+	f.updatePasswordHash = newHash
 	return f.updatePasswordErr
 }
 
@@ -299,11 +305,14 @@ func TestSettersPassthrough(t *testing.T) {
 		t.Fatalf("unexpected set active call: user=%q active=%v", store.setActiveUserID, store.setActiveValue)
 	}
 
-	if err := svc.UpdatePassword(context.TODO(), "u1", "hash"); err != nil {
+	if err := svc.UpdatePassword(context.TODO(), "u1", "old", "hash"); err != nil {
 		t.Fatalf("UpdatePassword error: %v", err)
 	}
 	if store.updatePasswordUserID != "u1" || store.updatePasswordHash != "hash" {
 		t.Fatalf("unexpected update password call: user=%q hash=%q", store.updatePasswordUserID, store.updatePasswordHash)
+	}
+	if err := svc.UpgradePasswordHash(context.TODO(), "u1", "hash", "stronger"); err != nil || store.updatePasswordHash != "stronger" {
+		t.Fatalf("UpgradePasswordHash: hash=%q err=%v", store.updatePasswordHash, err)
 	}
 }
 
@@ -449,7 +458,7 @@ func TestServicePassthroughErrors(t *testing.T) {
 		if err := svc.SetActive(context.TODO(), "u1", false); err == nil || err.Error() != "set active failed" {
 			t.Fatalf("expected set active failed error, got %v", err)
 		}
-		if err := svc.UpdatePassword(context.TODO(), "u1", "hash"); err == nil || err.Error() != "update password failed" {
+		if err := svc.UpdatePassword(context.TODO(), "u1", "old", "hash"); err == nil || err.Error() != "update password failed" {
 			t.Fatalf("expected update password failed error, got %v", err)
 		}
 		if _, err := svc.UpdateAvatar(context.TODO(), "u1", "key", 1); err == nil || err.Error() != "update avatar failed" {

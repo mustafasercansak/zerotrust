@@ -230,7 +230,7 @@ func TestHandler_OAuthFlow_Integration(t *testing.T) {
 	clientRepo := NewClientRepository(pool)
 	codeStore := NewAuthCodeStore(rdb)
 	oidcSvc := NewService(clientRepo, codeStore, userSvc, ks, "http://localhost", nil)
-	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", nil, nil, nil)
+	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", nil, nil, rdb)
 
 	// Test Authorize handler (redirect to consent because logged in)
 	// We mimic a valid token cookie
@@ -240,7 +240,7 @@ func TestHandler_OAuthFlow_Integration(t *testing.T) {
 		Value: tokenStr.AccessToken,
 	}
 
-	req, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=test-client-id&redirect_uri=http://localhost/callback&response_type=code&scope=openid+profile+email&state=abc", nil)
+	req, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=test-client-id&redirect_uri=http://localhost/callback&response_type=code&code_challenge="+pkceChallenge+"&scope=openid+profile+email&state=abc", nil)
 	req.AddCookie(cookie)
 	// Mock a dummy authSvc to bypass IsRevoked check
 	dummyAuthSvc := auth.NewService(userSvc, &mockSessionRepo{}, &testServiceAccountStore{}, rdb, ks, nil, nil)
@@ -259,13 +259,7 @@ func TestHandler_OAuthFlow_Integration(t *testing.T) {
 	}
 
 	// Test Consent approval POST
-	consentReqBody, _ := json.Marshal(ConsentRequest{
-		ClientID:     "test-client-id",
-		RedirectURI:  "http://localhost/callback",
-		Scopes:       []string{"openid", "profile", "email"},
-		State:        "abc",
-		Approved:     true,
-	})
+	consentReqBody := consentBody(t, h, AuthRequest{UserID: u.ID, ClientID: "test-client-id", RedirectURI: "http://localhost/callback", Scopes: []string{"openid", "profile", "email"}, State: "abc"}, true)
 	consentReq, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(consentReqBody))
 	consentReq.AddCookie(cookie)
 	consentRR := httptest.NewRecorder()
@@ -376,17 +370,14 @@ func TestHandler_Revoke_Integration(t *testing.T) {
 	codeStore := NewAuthCodeStore(rdb)
 	oidcSvc := NewService(clientRepo, codeStore, userSvc, ks, "http://localhost", nil)
 	authSvc := auth.NewService(userSvc, &mockSessionRepo{}, &testServiceAccountStore{}, rdb, ks, nil, nil)
-	h := NewHandler(oidcSvc, clientRepo, userSvc, authSvc, ks, "http://localhost", "http://localhost", nil, nil, nil)
+	h := NewHandler(oidcSvc, clientRepo, userSvc, authSvc, ks, "http://localhost", "http://localhost", nil, nil, rdb)
 
 	// Issue a token via the full flow
 	tokenPair, _ := auth.GenerateTokenPair(ks, u.ID, u.Email, u.Locale, nil, nil, time.Hour)
 	cookie := &http.Cookie{Name: "access_token", Value: tokenPair.AccessToken}
 
 	// Consent → get auth code
-	consentBody, _ := json.Marshal(ConsentRequest{
-		ClientID: "revoke-client", RedirectURI: "http://localhost/cb",
-		Scopes: []string{"openid"}, State: "s1", Approved: true,
-	})
+	consentBody := consentBody(t, h, AuthRequest{UserID: u.ID, ClientID: "revoke-client", RedirectURI: "http://localhost/cb", Scopes: []string{"openid"}, State: "s1"}, true)
 	consentReq, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(consentBody))
 	consentReq.AddCookie(cookie)
 	consentRR := httptest.NewRecorder()
@@ -502,16 +493,13 @@ func TestHandler_AuditLogging_Consent(t *testing.T) {
 	oidcSvc := NewService(clientRepo, codeStore, userSvc, ks, "http://localhost", nil)
 
 	al := &mockAuditLogger{}
-	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", al, nil, nil)
+	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", al, nil, rdb)
 
 	tokenPair, _ := auth.GenerateTokenPair(ks, u.ID, u.Email, u.Locale, nil, nil, time.Hour)
 	cookie := &http.Cookie{Name: "access_token", Value: tokenPair.AccessToken}
 
 	// Denied consent must log oidc.consent_denied
-	denyBody, _ := json.Marshal(ConsentRequest{
-		ClientID: "audit-client", RedirectURI: "http://localhost/cb",
-		Scopes: []string{"openid"}, Approved: false,
-	})
+	denyBody := consentBody(t, h, AuthRequest{UserID: u.ID, ClientID: "audit-client", RedirectURI: "http://localhost/cb", Scopes: []string{"openid"}}, false)
 	denyReq, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(denyBody))
 	denyReq.AddCookie(cookie)
 	h.Consent(httptest.NewRecorder(), denyReq)
@@ -523,10 +511,7 @@ func TestHandler_AuditLogging_Consent(t *testing.T) {
 	}
 
 	// Approved consent must log oidc.consent_approved
-	approveBody, _ := json.Marshal(ConsentRequest{
-		ClientID: "audit-client", RedirectURI: "http://localhost/cb",
-		Scopes: []string{"openid"}, Approved: true,
-	})
+	approveBody := consentBody(t, h, AuthRequest{UserID: u.ID, ClientID: "audit-client", RedirectURI: "http://localhost/cb", Scopes: []string{"openid"}}, true)
 	approveReq, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(approveBody))
 	approveReq.AddCookie(cookie)
 	h.Consent(httptest.NewRecorder(), approveReq)
@@ -809,6 +794,9 @@ func (s *stubClientRepo) Delete(_ context.Context, _ string) (string, error) { r
 func (s *stubClientRepo) Update(_ context.Context, id, name string, uris, scopes []string) (*Client, error) {
 	return &Client{ID: id, Name: name, RedirectURIs: uris, AllowedScopes: scopes}, nil
 }
+func (s *stubClientRepo) FindByID(_ context.Context, id string) (*Client, error) {
+	return &Client{ID: id, RedirectURIs: s.redirectURIs}, nil
+}
 func (s *stubClientRepo) RotateSecret(_ context.Context, _ string) (string, error) {
 	return "stub-secret", nil
 }
@@ -891,9 +879,31 @@ func (m *mockAuditLogger) metadataFor(action string) map[string]any {
 }
 
 // mockMFAChecker satisfies consentMFAGuard for unit tests.
-type mockMFAChecker struct{ enabled bool }
+type mockMFAChecker struct {
+	enabled bool
+	err     error
+}
 
-func (m *mockMFAChecker) IsEnabled(_ context.Context, _ string) bool { return m.enabled }
+func (m *mockMFAChecker) IsEnabled(_ context.Context, _ string) (bool, error) { return m.enabled, m.err }
+
+func TestHandler_Consent_UnknownFactorsRefuseTheApproval(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	defer rdb.Close()
+	ks, _ := auth.LoadOrGenerateKeyStore("", "", auth.AlgEdDSA)
+	clientRepo := &stubClientRepo{redirectURIs: []string{"https://app.example.com/cb"}}
+	svc := NewService(clientRepo, NewAuthCodeStore(rdb), user.NewService(&mockUserReader{}), ks, "https://issuer.example.com", nil)
+	h := &Handler{svc: svc, clientRepo: clientRepo, ks: ks, rdb: rdb, requests: NewAuthRequestStore(rdb), mfaSvc: &mockMFAChecker{err: errors.New("database down")}}
+
+	pair, _ := auth.GenerateTokenPair(ks, "user-1", "u@example.com", "en", nil, nil, time.Hour)
+	body := consentBody(t, h, AuthRequest{UserID: "user-1", ClientID: "some-client", RedirectURI: "https://app.example.com/cb"}, true)
+	req := httptest.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(body))
+	req.AddCookie(&http.Cookie{Name: "access_token", Value: pair.AccessToken})
+	rr := httptest.NewRecorder()
+	h.Consent(rr, req)
+	if rr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status=%d body=%s want 503", rr.Code, rr.Body.String())
+	}
+}
 
 func TestHandler_Consent_RequiresStepUpWhenMFAEnabled(t *testing.T) {
 	mr, err := miniredis.Run()
@@ -909,18 +919,13 @@ func TestHandler_Consent_RequiresStepUpWhenMFAEnabled(t *testing.T) {
 		ks:     ks,
 		mfaSvc: &mockMFAChecker{enabled: true},
 		rdb:    rdb,
+		requests: NewAuthRequestStore(rdb),
 	}
 
 	tokenPair, _ := auth.GenerateTokenPair(ks, "user-1", "u@example.com", "en", nil, nil, time.Hour)
 	cookie := &http.Cookie{Name: "access_token", Value: tokenPair.AccessToken}
 
-	body, _ := json.Marshal(ConsentRequest{
-		ClientID:    "some-client",
-		RedirectURI: "http://localhost/cb",
-		Scopes:      []string{"openid"},
-		State:       "s",
-		Approved:    true,
-	})
+	body := consentBody(t, h, AuthRequest{UserID: "user-1", ClientID: "some-client", RedirectURI: "http://localhost/cb", Scopes: []string{"openid"}, State: "s"}, true)
 	req, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(body))
 	req.AddCookie(cookie)
 	rr := httptest.NewRecorder()
@@ -948,14 +953,10 @@ func TestHandler_Consent_InternalErrorNotLeaked(t *testing.T) {
 	ks, _ := auth.LoadOrGenerateKeyStore("", "", auth.AlgEdDSA)
 	clientRepo := &stubClientRepo{redirectURIs: []string{"https://app.example.com/cb"}}
 	svc := NewService(clientRepo, codeStore, user.NewService(&mockUserReader{}), ks, "https://issuer.example.com", nil)
-	h := &Handler{svc: svc, clientRepo: clientRepo, ks: ks}
+	h := &Handler{svc: svc, clientRepo: clientRepo, ks: ks, requests: newRequestStore(t)}
 
 	tokenPair, _ := auth.GenerateTokenPair(ks, "user-1", "u@example.com", "en", nil, nil, time.Hour)
-	body, _ := json.Marshal(ConsentRequest{
-		ClientID:    "some-client",
-		RedirectURI: "https://app.example.com/cb",
-		Approved:    true,
-	})
+	body := consentBody(t, h, AuthRequest{UserID: "user-1", ClientID: "some-client", RedirectURI: "https://app.example.com/cb"}, true)
 	req := httptest.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(body))
 	req.AddCookie(&http.Cookie{Name: "access_token", Value: tokenPair.AccessToken})
 	rr := httptest.NewRecorder()
@@ -1254,18 +1255,13 @@ func TestHandler_RefreshToken_Integration(t *testing.T) {
 	codeStore := NewAuthCodeStore(rdb)
 	refreshStore := NewRefreshTokenStore(rdb)
 	oidcSvc := NewService(clientRepo, codeStore, userSvc, ks, "http://localhost", refreshStore)
-	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", nil, nil, nil)
+	h := NewHandler(oidcSvc, clientRepo, userSvc, nil, ks, "http://localhost", "http://localhost", nil, nil, rdb)
 
 	// Seed an auth code session and exchange it to obtain a refresh token
 	tokenPair, _ := auth.GenerateTokenPair(ks, u.ID, u.Email, u.Locale, nil, nil, time.Hour)
 	cookie := &http.Cookie{Name: "access_token", Value: tokenPair.AccessToken}
 
-	consentBody, _ := json.Marshal(ConsentRequest{
-		ClientID:    "refresh-client",
-		RedirectURI: "http://localhost/cb",
-		Scopes:      []string{"openid", "profile", "offline_access"},
-		Approved:    true,
-	})
+	consentBody := consentBody(t, h, AuthRequest{UserID: u.ID, ClientID: "refresh-client", RedirectURI: "http://localhost/cb", Scopes: []string{"openid", "profile", "offline_access"}}, true)
 	consentReq, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(consentBody))
 	consentReq.AddCookie(cookie)
 	consentRR := httptest.NewRecorder()
@@ -1357,13 +1353,14 @@ func TestHandler_Authorize_Prompt(t *testing.T) {
 		ks:           ks,
 		publicAppURL: "http://localhost:3000",
 		clientRepo:   &stubClientRepo{redirectURIs: []string{"http://localhost/cb"}},
+		requests:     newRequestStore(t),
 	}
 
 	tokenPair, _ := auth.GenerateTokenPair(ks, "user-1", "u@example.com", "en", nil, nil, time.Hour)
 	cookie := &http.Cookie{Name: "access_token", Value: tokenPair.AccessToken}
 
 	// prompt=none, not logged in → redirect to redirect_uri with error=login_required
-	req, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&prompt=none&state=s1", nil)
+	req, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&code_challenge="+pkceChallenge+"&prompt=none&state=s1", nil)
 	rr := httptest.NewRecorder()
 	h.Authorize(rr, req)
 	if rr.Code != http.StatusFound {
@@ -1378,7 +1375,7 @@ func TestHandler_Authorize_Prompt(t *testing.T) {
 	}
 
 	// prompt=none, logged in → interaction_required (we always need consent)
-	req2, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&prompt=none", nil)
+	req2, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&code_challenge="+pkceChallenge+"&prompt=none", nil)
 	req2.AddCookie(cookie)
 	rr2 := httptest.NewRecorder()
 	h.Authorize(rr2, req2)
@@ -1391,7 +1388,7 @@ func TestHandler_Authorize_Prompt(t *testing.T) {
 	}
 
 	// prompt=login, logged in → force redirect to login (ignore existing session)
-	req3, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&prompt=login", nil)
+	req3, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&code_challenge="+pkceChallenge+"&prompt=login", nil)
 	req3.AddCookie(cookie)
 	rr3 := httptest.NewRecorder()
 	h.Authorize(rr3, req3)
@@ -1404,7 +1401,7 @@ func TestHandler_Authorize_Prompt(t *testing.T) {
 	}
 
 	// prompt=none + max_age=0 (token is already old enough to fail) → login_required
-	req4, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&prompt=none&max_age=0", nil)
+	req4, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&code_challenge="+pkceChallenge+"&prompt=none&max_age=0", nil)
 	req4.AddCookie(cookie)
 	rr4 := httptest.NewRecorder()
 	h.Authorize(rr4, req4)
@@ -1429,6 +1426,7 @@ func TestHandler_Authorize_MaxAge(t *testing.T) {
 		ks:           ks,
 		publicAppURL: "http://localhost:3000",
 		clientRepo:   &stubClientRepo{redirectURIs: []string{"http://localhost/cb"}},
+		requests:     newRequestStore(t),
 	}
 
 	// Issue a token stamped with iat = now, so it is 0 seconds old.
@@ -1438,7 +1436,7 @@ func TestHandler_Authorize_MaxAge(t *testing.T) {
 
 	// max_age=0: even a freshly-issued token is >0 seconds old by the time we
 	// check; use max_age=99999 (≈27h) to confirm the happy path first.
-	req, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&max_age=99999", nil)
+	req, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&code_challenge="+pkceChallenge+"&max_age=99999", nil)
 	req.AddCookie(cookie)
 	rr := httptest.NewRecorder()
 	h.Authorize(rr, req)
@@ -1451,7 +1449,7 @@ func TestHandler_Authorize_MaxAge(t *testing.T) {
 	}
 
 	// max_age=0: force re-auth (token is always at least a few ms old).
-	req2, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&max_age=0", nil)
+	req2, _ := http.NewRequest("GET", "/oauth2/authorize?client_id=stub-client&redirect_uri=http://localhost/cb&response_type=code&code_challenge="+pkceChallenge+"&max_age=0", nil)
 	req2.AddCookie(cookie)
 	rr2 := httptest.NewRecorder()
 	h.Authorize(rr2, req2)

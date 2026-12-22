@@ -176,7 +176,7 @@ type testMFAChecker struct {
 	valid bool
 }
 
-func (m *testMFAChecker) IsEnabled(ctx context.Context, userID string) bool      { return true }
+func (m *testMFAChecker) IsEnabled(context.Context, string) (bool, error)        { return true, nil }
 func (m *testMFAChecker) Validate(ctx context.Context, userID, code string) bool { return m.valid }
 func (m *testMFAChecker) ValidateStepUp(ctx context.Context, userID, code string) bool {
 	return m.valid
@@ -184,7 +184,9 @@ func (m *testMFAChecker) ValidateStepUp(ctx context.Context, userID, code string
 func (m *testMFAChecker) Setup(ctx context.Context, userID, email, currentCode string) (string, string, []string, error) {
 	return "", "", nil, nil
 }
-func (m *testMFAChecker) VerifyAndEnable(ctx context.Context, userID, code string) error { return nil }
+func (m *testMFAChecker) VerifyAndEnable(context.Context, string, string, string) error {
+	return nil
+}
 
 func TestMFAChallenge(t *testing.T) {
 	mr, err := miniredis.Run()

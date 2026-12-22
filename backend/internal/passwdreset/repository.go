@@ -81,8 +81,8 @@ type tokenRow struct {
 }
 
 // ConsumeAndReset atomically validates the reset token, marks it used, updates
-// the user's password hash, and revokes all their sessions in a single
-// transaction. The token is looked up and validated (found, unused, unexpired)
+// the user's password hash, and ends all their sessions and OIDC grants in a
+// single transaction. The token is looked up and validated (found, unused, unexpired)
 // before any bcrypt work runs, so an unauthenticated caller submitting garbage
 // tokens cannot force expensive bcrypt comparisons/hashes. (ISSUE_LIST #84)
 // If any step fails the transaction is rolled back and the token remains valid.
@@ -142,7 +142,8 @@ func (r *Repository) ConsumeAndReset(ctx context.Context, rawToken, newPassword 
 	}
 
 	if _, err = tx.Exec(ctx, `
-		UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2::uuid
+		UPDATE users SET password_hash = $1, sessions_revoked_at = clock_timestamp(), updated_at = NOW()
+		WHERE id = $2::uuid
 	`, string(newHash), row.UserID); err != nil {
 		return "", err
 	}

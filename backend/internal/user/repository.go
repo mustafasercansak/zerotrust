@@ -17,6 +17,10 @@ var ErrNotFound = errors.New("user_not_found")
 var ErrEmailTaken = errors.New("email_taken")
 var ErrUnknownRole = errors.New("unknown_role")
 
+// ErrPasswordChanged is returned when the stored password is not the one that
+// was checked before.
+var ErrPasswordChanged = errors.New("password_changed")
+
 // ErrLastAdmin is returned when an operation would leave the system with no
 // active admin (demoting or deactivating the last one). See ISSUE_LIST #34.
 var ErrLastAdmin = errors.New("last_admin")
@@ -165,10 +169,10 @@ func (r *Repository) CreateWithRoles(ctx context.Context, email, passwordHash, l
 func (r *Repository) FindByID(ctx context.Context, id string) (*User, error) {
 	u := &User{}
 	err := r.db.QueryRow(ctx, `
-		SELECT id, email, first_name, last_name, avatar_object_key <> '', password_hash, locale, notify_security_emails, is_active, created_at, updated_at
+		SELECT id, email, first_name, last_name, avatar_object_key <> '', password_hash, locale, notify_security_emails, is_active, created_at, updated_at, sessions_revoked_at
 		FROM users WHERE id = $1
 	`, id).Scan(
-		&u.ID, &u.Email, &u.FirstName, &u.LastName, &u.HasAvatar, &u.PasswordHash, &u.Locale, &u.NotifySecurityEmails, &u.IsActive, &u.CreatedAt, &u.UpdatedAt,
+		&u.ID, &u.Email, &u.FirstName, &u.LastName, &u.HasAvatar, &u.PasswordHash, &u.Locale, &u.NotifySecurityEmails, &u.IsActive, &u.CreatedAt, &u.UpdatedAt, &u.SessionsRevokedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -449,14 +453,15 @@ func (r *Repository) SetRoles(ctx context.Context, userID string, roleNames []st
 }
 
 // BulkSetActive activates or deactivates multiple user accounts in one transaction.
-// When deactivating, it guards against removing the last active admin.
-func (r *Repository) BulkSetActive(ctx context.Context, userIDs []string, active bool) error {
+// When deactivating, it guards against removing the last active admin. It returns
+// what the status of every account was; unknown IDs are left out.
+func (r *Repository) BulkSetActive(ctx context.Context, userIDs []string, active bool) (before map[string]bool, err error) {
 	if len(userIDs) == 0 {
-		return nil
+		return nil, nil
 	}
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback(ctx)
 
@@ -471,7 +476,7 @@ func (r *Repository) BulkSetActive(ctx context.Context, userIDs []string, active
 			WHERE ro.name = $1 AND u.is_active = true
 			  AND u.id <> ALL($2::uuid[])
 		`, adminRoleName, userIDs).Scan(&remainingAdmins); err != nil {
-			return err
+			return nil, err
 		}
 		if remainingAdmins == 0 {
 			// Check whether any of the targets are actually admins; if none are,
@@ -484,22 +489,39 @@ func (r *Repository) BulkSetActive(ctx context.Context, userIDs []string, active
 				JOIN roles ro ON ur.role_id = ro.id
 				WHERE ro.name = $1 AND u.is_active = true AND u.id = ANY($2::uuid[])
 			`, adminRoleName, userIDs).Scan(&adminTargets); err != nil {
-				return err
+				return nil, err
 			}
 			if adminTargets > 0 {
-				return ErrLastAdmin
+				return nil, ErrLastAdmin
 			}
 		}
 	}
 
-	_, err = tx.Exec(ctx,
-		`UPDATE users SET is_active = $1, updated_at = NOW() WHERE id = ANY($2::uuid[])`,
-		active, userIDs,
-	)
+	rows, err := tx.Query(ctx, `
+		WITH old AS (
+			SELECT id, is_active FROM users WHERE id = ANY($2::uuid[]) ORDER BY id FOR UPDATE
+		)
+		UPDATE users u SET is_active = $1, updated_at = NOW()
+		FROM old WHERE u.id = old.id
+		RETURNING u.id::text, old.is_active
+	`, active, userIDs)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit(ctx)
+	defer rows.Close()
+	before = make(map[string]bool, len(userIDs))
+	for rows.Next() {
+		var id string
+		var wasActive bool
+		if err := rows.Scan(&id, &wasActive); err != nil {
+			return nil, err
+		}
+		before[id] = wasActive
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return before, tx.Commit(ctx)
 }
 
 // SetActive activates or deactivates a user account.
@@ -569,12 +591,35 @@ func guardLastAdmin(ctx context.Context, tx pgx.Tx, targetUserID string) error {
 	return nil
 }
 
-// UpdatePassword replaces the stored password hash for a user.
-func (r *Repository) UpdatePassword(ctx context.Context, userID, passwordHash string) error {
-	_, err := r.db.Exec(ctx, `
-		UPDATE users SET password_hash = $1, updated_at = NOW() WHERE id = $2
-	`, passwordHash, userID)
-	return err
+// UpdatePassword stores the hash of a new password and, in the same statement,
+// ends everything the user was signed in to. currentHash is the hash the old
+// password was checked against: when it is no longer the stored one, a reset or
+// another change came first and ErrPasswordChanged is returned.
+func (r *Repository) UpdatePassword(ctx context.Context, userID, currentHash, newHash string) error {
+	return r.replacePasswordHash(ctx, `
+		UPDATE users SET password_hash = $1, sessions_revoked_at = clock_timestamp(), updated_at = NOW()
+		WHERE id = $2 AND password_hash = $3
+	`, userID, currentHash, newHash)
+}
+
+// UpgradePasswordHash stores another hash of the same password. Like
+// UpdatePassword it never overwrites a password that changed in the meantime.
+func (r *Repository) UpgradePasswordHash(ctx context.Context, userID, currentHash, newHash string) error {
+	return r.replacePasswordHash(ctx, `
+		UPDATE users SET password_hash = $1, updated_at = NOW()
+		WHERE id = $2 AND password_hash = $3
+	`, userID, currentHash, newHash)
+}
+
+func (r *Repository) replacePasswordHash(ctx context.Context, sql, userID, currentHash, newHash string) error {
+	tag, err := r.db.Exec(ctx, sql, newHash, userID, currentHash)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		return ErrPasswordChanged
+	}
+	return nil
 }
 
 // GetPermissions returns all resource:action strings for the user via their roles.

@@ -67,31 +67,26 @@ type TokenResponse struct {
 // accessTokenTTL is the lifetime of access and ID tokens issued to clients.
 const accessTokenTTL = 1 * time.Hour
 
-// revokedSince reports whether the user was signed out everywhere at or after
-// issuedAt.
-func (s *Service) revokedSince(ctx context.Context, userID string, issuedAt time.Time) bool {
-	return s.refreshStore != nil && s.refreshStore.RevokedSince(ctx, userID, issuedAt)
-}
-
 // authenticateClient checks the credentials presented at the token endpoint
 // before a code or refresh token is consumed (RFC 6749 §3.2.1, §6). Every client
 // created through the admin API has a secret and must present it, with or
-// without PKCE; a client with no stored secret hash is public and may omit it.
-func (s *Service) authenticateClient(ctx context.Context, clientID, clientSecret string) error {
+// without PKCE. A client with no stored secret hash is public: nothing about it
+// was proven, whatever secret it sent.
+func (s *Service) authenticateClient(ctx context.Context, clientID, clientSecret string) (public bool, err error) {
 	if s.clientRepo == nil {
-		return nil
+		return true, nil
 	}
 	client, err := s.clientRepo.FindByClientID(ctx, clientID)
 	if err != nil {
-		return ErrInvalidGrant
+		return false, ErrInvalidGrant
 	}
-	if client.ClientSecretHash == "" {
-		return nil
+	if client.IsPublic() {
+		return true, nil
 	}
 	if _, err := s.clientRepo.AuthenticateClient(ctx, clientID, clientSecret); err != nil {
-		return ErrInvalidGrant
+		return false, ErrInvalidGrant
 	}
-	return nil
+	return false, nil
 }
 
 // CreateAuthCodeSession initializes and saves an authorization code session.
@@ -133,7 +128,8 @@ func (s *Service) CreateAuthCodeSession(ctx context.Context, userID, clientID, r
 
 // ExchangeCode exchanges an authorization code for access and ID tokens, validating client/PKCE credentials.
 func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret, redirectURI, codeVerifier string) (*TokenResponse, error) {
-	if err := s.authenticateClient(ctx, clientID, clientSecret); err != nil {
+	public, err := s.authenticateClient(ctx, clientID, clientSecret)
+	if err != nil {
 		return nil, err
 	}
 
@@ -150,9 +146,9 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 		return nil, ErrInvalidRedirectURI
 	}
 
-	// Without a client secret, PKCE is the only proof that the code belongs to
-	// the caller.
-	if clientSecret == "" && session.CodeChallenge == "" {
+	// For a public client PKCE is the only proof that the code belongs to the
+	// caller.
+	if public && session.CodeChallenge == "" {
 		return nil, ErrInvalidGrant
 	}
 
@@ -163,13 +159,15 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 		}
 	}
 
+	// Taken before the user is read: a sign-out everywhere that this read does not
+	// see yet then still counts as later than the tokens.
+	now := time.Now()
 	u, err := s.userSvc.FindByID(ctx, session.UserID)
-	if err != nil || !u.IsActive || s.revokedSince(ctx, session.UserID, session.issuedAt()) {
+	if err != nil || !u.IsActive || u.SignedOutSince(session.issuedAt()) {
 		return nil, ErrInvalidGrant
 	}
 
 	// Generate standard OAuth2 Access Token
-	now := time.Now()
 	accessTTL := accessTokenTTL
 
 	accessClaims := auth.Claims{
@@ -250,10 +248,11 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 
 	if s.refreshStore != nil && hasScope(session.Scopes, "offline_access") {
 		rt, rtErr := s.refreshStore.Save(ctx, &OIDCRefreshSession{
-			UserID:   u.ID,
-			ClientID: clientID,
-			Scopes:   session.Scopes,
-			AuthTime: session.AuthTime,
+			UserID:    u.ID,
+			ClientID:  clientID,
+			Scopes:    session.Scopes,
+			AuthTime:  session.AuthTime,
+			GrantedAt: session.issuedAt(),
 		})
 		if rtErr != nil {
 			return nil, rtErr
@@ -272,7 +271,7 @@ func (s *Service) ExchangeRefreshToken(ctx context.Context, refreshToken, client
 		return nil, errors.New("refresh_token_not_supported")
 	}
 
-	if err := s.authenticateClient(ctx, clientID, clientSecret); err != nil {
+	if _, err := s.authenticateClient(ctx, clientID, clientSecret); err != nil {
 		return nil, err
 	}
 
@@ -310,12 +309,12 @@ func (s *Service) ExchangeRefreshToken(ctx context.Context, refreshToken, client
 		}
 	}
 
+	now := time.Now() // before the read, as in ExchangeCode
 	u, err := s.userSvc.FindByID(ctx, sess.UserID)
-	if err != nil || !u.IsActive {
+	if err != nil || !u.IsActive || u.SignedOutSince(sess.grantedAt()) {
 		return nil, ErrInvalidGrant
 	}
 
-	now := time.Now()
 	accessTTL := accessTokenTTL
 	accessClaims := auth.Claims{
 		UserID:      u.ID,
@@ -339,11 +338,12 @@ func (s *Service) ExchangeRefreshToken(ctx context.Context, refreshToken, client
 	}
 
 	newRT, err := s.refreshStore.Save(ctx, &OIDCRefreshSession{
-		UserID:   u.ID,
-		ClientID: clientID,
-		Scopes:   scopes,
-		AuthTime: sess.AuthTime,
-		FamilyID: sess.FamilyID, // keep the grant chain identity for reuse detection
+		UserID:    u.ID,
+		ClientID:  clientID,
+		Scopes:    scopes,
+		AuthTime:  sess.AuthTime,
+		GrantedAt: sess.grantedAt(),
+		FamilyID:  sess.FamilyID, // keep the grant chain identity for reuse detection
 	})
 	if err != nil {
 		return nil, err

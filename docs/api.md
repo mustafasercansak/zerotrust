@@ -151,7 +151,7 @@ With `"mfa_enrollment_required": true` the account has no second factor yet: a 6
 | `invalid_credentials` | 401 | Wrong email or password |
 | `user_inactive` | 401 | Account is disabled |
 | `account_locked` | 429 | Progressive lockout active; `Retry-After` header set |
-| `mfa_enrollment_unavailable` | 503 | MFA must be set up, but the code could not be emailed |
+| `mfa_enrollment_unavailable` | 503 | MFA must be set up, but the code could not be emailed or TOTP is switched off (`MFA_ENABLED=false`) |
 | `high_risk_blocked` | 403 | Risk score exceeded block threshold and risk-based auth is enabled |
 | `ip_not_allowed` | 403 | Source IP is not on the IP allowlist |
 | `country_not_allowed` | 403 | Source country is not on the country allowlist |
@@ -302,9 +302,11 @@ Consume a reset token and set a new password.
 
 Start the authorization code flow. Query parameters: `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`, `prompt`, `max_age`.
 
-`max_age` counts from the time the user signed in, which the ID token carries as `auth_time`; refreshing the session does not change it. When `prompt=login` or `max_age` asks for a new sign-in, the login page returns to this endpoint with an added `reauth_after` parameter, so the user is asked once.
+`max_age` counts from the time the user signed in, which the ID token carries as `auth_time`; refreshing the session does not change it. When `prompt=login` or `max_age` asks for a new sign-in, the login page returns to this endpoint with an added `reauth` parameter, so the user is asked once. The parameter names a record on the server; only a sign-in made after the user was sent to the login page satisfies it.
 
-Redirects to the frontend consent screen if the user is authenticated, or to login first. A signed-in user whose address or country is not allowed is sent back to `redirect_uri` with `error=access_denied`.
+A client without a secret must send `code_challenge`; otherwise the user is sent back with `error=invalid_request`. A registered `redirect_uri` that breaks the [redirect URI rules](#admin--oidc-clients) answers `400 invalid_redirect_uri`.
+
+Redirects to the frontend consent screen (`/oauth2/consent?request_id=…&client_id=…&scope=…`) if the user is authenticated, or to login first. The request itself stays on the server for 10 minutes. A signed-in user whose address or country is not allowed is sent back to `redirect_uri` with `error=access_denied`.
 
 ### `POST /oauth2/token`
 
@@ -346,7 +348,15 @@ RP-Initiated Logout. Invalidates the OIDC session and optionally redirects to `p
 
 Called by the frontend after the user approves or denies the authorization request. Issues the auth code on approval.
 
-**Error codes:** `unauthorized`, `invalid_token`, `user_inactive` (401), `ip_not_allowed`, `country_not_allowed`, `device_not_allowed` (403), `mfa_required` (403, the user has a second factor and no recent proof).
+**Request:**
+```json
+{ "request_id": "<from the consent page address>", "client_id": "…", "scopes": ["openid"], "approved": true }
+```
+`client_id` and `scopes` repeat what the page showed and must match the stored request.
+
+**Response `200 OK`:** `{ "redirect_url": "https://…" }`
+
+**Error codes:** `invalid_authorization_request` (400, unknown, expired or already answered request, or it belongs to another user or an older sign-in), `mfa_unavailable` (503, the user's second factors could not be read), `unauthorized`, `invalid_token`, `user_inactive` (401), `ip_not_allowed`, `country_not_allowed`, `device_not_allowed` (403), `mfa_required` (403, the user has a second factor and no recent proof).
 
 ---
 
@@ -619,6 +629,8 @@ Granting the `admin` role requires the caller to hold `admin` themselves; otherw
 
 **Request:** `{ "user_ids": ["uuid", "…"], "is_active": false }`
 
+The audit entry lists the previous status of every changed user.
+
 ### `GET /api/v1/admin/users/{id}/sessions`
 
 **Permission:** `users:read`
@@ -736,7 +748,7 @@ Every redirect URI must be an `https` address, an `http` address on `localhost` 
 
 ### `PUT /api/v1/admin/oidc/clients/{id}`
 
-Update client metadata (not the secret). The redirect URI rules are the same, so a client registered earlier with a plain `http` address needs a new one when it is edited.
+Update client metadata (not the secret). The redirect URI rules apply to added addresses. An address registered before the rules existed can stay while other fields are edited, but no codes are sent to it until it is replaced.
 
 ### `DELETE /api/v1/admin/oidc/clients/{id}`
 
@@ -769,7 +781,7 @@ Service accounts are M2M credentials that use the `client_credentials` OAuth2 gr
 
 **Permission:** `service_accounts:update` + step-up MFA
 
-Same body as creating, plus `is_active`. Leaving out `dpop_required` keeps its value. Turning it on affects new tokens; unbound tokens already issued expire within 5 minutes.
+Same body as creating, plus `is_active`. Leaving out `dpop_required` keeps its value. Turning it on also ends unbound tokens already issued.
 
 ### `PATCH /api/v1/admin/service-accounts/{id}/status`
 
@@ -777,7 +789,7 @@ Same body as creating, plus `is_active`. Leaving out `dpop_required` keeps its v
 
 ### `POST /api/v1/admin/service-accounts/{id}/rotate`
 
-**Permission:** `service_accounts:update` + step-up MFA, and every scope of the account itself (`403 forbidden_scope` otherwise). Returns the new plaintext secret.
+**Permission:** `service_accounts:update` + step-up MFA, and every scope the account has at the moment of the rotation (`403 forbidden_scope` otherwise). Returns the new plaintext secret.
 
 The body is optional: `{"revoke_old_secret": true}` stops the old secret at once. By default it keeps working for one hour. Access tokens already issued stay valid until they expire (5 minutes).
 

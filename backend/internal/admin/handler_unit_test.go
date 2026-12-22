@@ -106,24 +106,25 @@ func TestToResponseHandlesNilRoles(t *testing.T) {
 }
 
 type mockUserManager struct {
-	listResult         user.ListResult
-	listErr            error
-	registerUser       *user.User
-	registerErr        error
-	updateProfileUser  *user.User
-	updateProfileErr   error
-	setRolesErr        error
-	setActiveErr       error
-	bulkSetActiveErr   error
-	bulkSetActiveIDs   []string
-	bulkSetActiveValue bool
-	findByIDUser       *user.User
-	findByIDErr        error
-	lastListParams     user.ListParams
-	lastSetRolesID     string
-	lastSetRoles       []string
-	lastSetActiveID    string
-	lastSetActiveValue bool
+	listResult          user.ListResult
+	listErr             error
+	registerUser        *user.User
+	registerErr         error
+	updateProfileUser   *user.User
+	updateProfileErr    error
+	setRolesErr         error
+	setActiveErr        error
+	bulkSetActiveErr    error
+	bulkSetActiveIDs    []string
+	bulkSetActiveBefore map[string]bool
+	bulkSetActiveValue  bool
+	findByIDUser        *user.User
+	findByIDErr         error
+	lastListParams      user.ListParams
+	lastSetRolesID      string
+	lastSetRoles        []string
+	lastSetActiveID     string
+	lastSetActiveValue  bool
 }
 
 func (m *mockUserManager) List(_ context.Context, p user.ListParams) (user.ListResult, error) {
@@ -160,10 +161,10 @@ func (m *mockUserManager) SetActive(_ context.Context, userID string, active boo
 	return m.setActiveErr
 }
 
-func (m *mockUserManager) BulkSetActive(_ context.Context, userIDs []string, active bool) error {
+func (m *mockUserManager) BulkSetActive(_ context.Context, userIDs []string, active bool) (map[string]bool, error) {
 	m.bulkSetActiveIDs = userIDs
 	m.bulkSetActiveValue = active
-	return m.bulkSetActiveErr
+	return m.bulkSetActiveBefore, m.bulkSetActiveErr
 }
 
 func (m *mockUserManager) FindByID(_ context.Context, id string) (*user.User, error) {

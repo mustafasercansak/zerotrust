@@ -3,6 +3,9 @@ package settings
 import (
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -148,7 +151,7 @@ func TestCache_KeepsTheLastKnownValueWhenTheStoreFails(t *testing.T) {
 	if err := cache.Preload(ctx, "ip_allowlist"); err != nil {
 		t.Fatalf("Preload: %v", err)
 	}
-	cache.Invalidate("ip_allowlist")
+	expire(cache, "ip_allowlist")
 	store.err = errors.New("connection lost")
 	if got := cache.GetString(ctx, "ip_allowlist", ""); got != "10.0.0.0/8" {
 		t.Fatalf("store down: %q want the last known value", got)
@@ -167,5 +170,66 @@ func TestCache_PreloadReportsAnUnreadableStore(t *testing.T) {
 	store.err = errors.New("boom")
 	if err := NewCache(store).Preload(context.Background(), "ip_allowlist"); err == nil {
 		t.Fatal("an unreadable store was accepted at startup")
+	}
+}
+
+// expire makes the next read query the store.
+func expire(c *Cache, key string) {
+	entry := c.vals[key]
+	entry.expires = time.Time{}
+	c.vals[key] = entry
+}
+
+// An administrator who just restricted access must not find the old rule in force
+// because the database failed before anyone read the new one.
+func TestCache_AWrittenValueIsTheLastKnownOne(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeCacheStore{values: map[string]string{"ip_allowlist": "0.0.0.0/0"}}
+	cache := NewCache(store)
+	if err := cache.Preload(ctx, "ip_allowlist"); err != nil {
+		t.Fatalf("Preload: %v", err)
+	}
+	h := NewHandler(&mockSettingsStore{}, cache)
+	rr := httptest.NewRecorder()
+	h.Update(rr, httptest.NewRequest(http.MethodPatch, "/api/v1/admin/settings",
+		strings.NewReader(`{"ip_allowlist":"10.0.0.0/8","country_allowlist":"TR"}`)))
+	if rr.Code != http.StatusNoContent {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	store.err = errors.New("connection lost")
+	if got := cache.GetString(ctx, "ip_allowlist", ""); got != "10.0.0.0/8" {
+		t.Errorf("ip_allowlist=%q want the value just written", got)
+	}
+	if got := cache.GetString(ctx, "country_allowlist", ""); got != "TR" {
+		t.Errorf("country_allowlist=%q want the value just written, it never had one before", got)
+	}
+}
+
+// slowStore runs during() between reading a value and returning it.
+type slowStore struct {
+	value  string
+	during func()
+}
+
+func (s *slowStore) Get(context.Context, string) (string, error) {
+	value := s.value
+	if s.during != nil {
+		s.during()
+	}
+	return value, nil
+}
+
+func TestCache_AQueryFromBeforeTheWriteDoesNotBringTheOldValueBack(t *testing.T) {
+	ctx := context.Background()
+	store := &slowStore{value: "old"}
+	cache := NewCache(store)
+	store.during = func() {
+		store.during = nil
+		store.value = "new"
+		cache.Written("ip_allowlist", "new")
+	}
+	_ = cache.GetString(ctx, "ip_allowlist", "")
+	if got := cache.GetString(ctx, "ip_allowlist", ""); got != "new" {
+		t.Errorf("value=%q want new", got)
 	}
 }

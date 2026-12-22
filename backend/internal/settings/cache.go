@@ -23,6 +23,9 @@ type Cache struct {
 	repo cacheStore
 	mu   sync.RWMutex
 	vals map[string]cachedEntry
+	// written counts Written calls, so that a query which began before a write
+	// does not put the old value back.
+	written int
 }
 
 type cachedEntry struct {
@@ -40,6 +43,7 @@ func NewCache(repo cacheStore) *Cache {
 func (c *Cache) read(ctx context.Context, key string) (string, bool) {
 	c.mu.RLock()
 	entry, ok := c.vals[key]
+	written := c.written
 	c.mu.RUnlock()
 	if ok && time.Now().Before(entry.expires) {
 		return entry.value, true
@@ -48,17 +52,24 @@ func (c *Cache) read(ctx context.Context, key string) (string, bool) {
 	val, err := c.repo.Get(ctx, key)
 	if errors.Is(err, ErrNotFound) {
 		c.mu.Lock()
-		delete(c.vals, key)
+		if c.written == written {
+			delete(c.vals, key)
+		}
 		c.mu.Unlock()
 		return "", false
 	}
 	if err != nil {
+		c.mu.RLock()
+		entry, ok = c.vals[key] // may have been written meanwhile
+		c.mu.RUnlock()
 		slog.Warn("setting not readable", "key", key, "last_known_value_used", ok, "error", err)
 		return entry.value, ok
 	}
 
 	c.mu.Lock()
-	c.vals[key] = cachedEntry{value: val, expires: time.Now().Add(cacheTTL)}
+	if c.written == written {
+		c.vals[key] = cachedEntry{value: val, expires: time.Now().Add(cacheTTL)}
+	}
 	c.mu.Unlock()
 	return val, true
 }
@@ -106,13 +117,11 @@ func (c *Cache) GetBool(ctx context.Context, key string, defaultVal bool) bool {
 	return defaultVal
 }
 
-// Invalidate forces a fresh query on the next read. The value itself stays as
-// the last known one.
-func (c *Cache) Invalidate(key string) {
+// Written takes note of a value that was just stored. The next read still queries
+// the store; if that fails, this is the last known value and not the one before.
+func (c *Cache) Written(key, value string) {
 	c.mu.Lock()
-	if entry, ok := c.vals[key]; ok {
-		entry.expires = time.Time{}
-		c.vals[key] = entry
-	}
+	c.vals[key] = cachedEntry{value: value}
+	c.written++
 	c.mu.Unlock()
 }

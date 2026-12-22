@@ -182,3 +182,35 @@ func TestRefreshTokens_KeepsRecentStepUpProof(t *testing.T) {
 		t.Error("a session without a proof gained one")
 	}
 }
+
+// The confirmation is still being checked while another tab refreshes the session.
+// The proof belongs to the session, not to the token that was just replaced.
+func TestMarkRecentMFA_FollowsARefreshThatWasFaster(t *testing.T) {
+	ctx := context.Background()
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	store := &testSessionStore{rotateUserID: "u1", rotateLastActive: time.Now(), rotateExpiresAt: time.Now().Add(time.Hour)}
+	svc := newRefreshPolicyService(t, &user.User{ID: "u1", Email: "u1@example.com", IsActive: true}, store, nil)
+	svc.rdb = rdb
+
+	first, err := svc.RefreshTokens(ctx, "old", "1.2.3.4", "ua", nil)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	second, err := svc.RefreshTokens(ctx, first.RefreshToken, "1.2.3.4", "ua", nil)
+	if err != nil {
+		t.Fatalf("second refresh: %v", err)
+	}
+	if err := MarkRecentMFA(ctx, rdb, "u1", hashToken("old"), time.Minute); err != nil {
+		t.Fatalf("mark: %v", err)
+	}
+	for name, tc := range map[string]struct {
+		token string
+		want  bool
+	}{"replaced": {"old", false}, "in between": {first.RefreshToken, false}, "current": {second.RefreshToken, true}} {
+		if got := mr.Exists(RecentMFAKey("u1", hashToken(tc.token))); got != tc.want {
+			t.Errorf("%s token confirmed=%v want %v", name, got, tc.want)
+		}
+	}
+}

@@ -116,10 +116,11 @@ func (s *Service) buildUser(ctx context.Context, userID, name, displayName strin
 	return &waUser{id: handle, name: name, displayName: displayName, creds: creds}, nil
 }
 
-// HasCredentials reports whether the user has at least one passkey registered.
-func (s *Service) HasCredentials(ctx context.Context, userID string) bool {
+// HasCredentials reports whether the user has at least one passkey registered. An
+// error means the answer is unknown.
+func (s *Service) HasCredentials(ctx context.Context, userID string) (bool, error) {
 	n, err := s.repo.Count(ctx, userID)
-	return err == nil && n > 0
+	return n > 0, err
 }
 
 // ListCredentials returns the user's passkeys for display/management.
@@ -267,8 +268,9 @@ func (s *Service) FinishRegistration(ctx context.Context, userID, name, displayN
 }
 
 // BeginLogin starts an assertion ceremony for the second factor and returns the
-// CredentialAssertion options (JSON) for navigator.credentials.get().
-func (s *Service) BeginLogin(ctx context.Context, userID, name, displayName string) (json.RawMessage, error) {
+// CredentialAssertion options (JSON) for navigator.credentials.get(). ceremony names
+// what the assertion is for; FinishLogin must be called with the same value.
+func (s *Service) BeginLogin(ctx context.Context, userID, name, displayName, ceremony string) (json.RawMessage, error) {
 	user, err := s.buildUser(ctx, userID, name, displayName)
 	if err != nil {
 		return nil, err
@@ -280,7 +282,7 @@ func (s *Service) BeginLogin(ctx context.Context, userID, name, displayName stri
 	if err != nil {
 		return nil, err
 	}
-	if err := s.saveSession(ctx, loginSessionKey(userID), session); err != nil {
+	if err := s.saveSession(ctx, loginSessionKey(userID, ceremony), session); err != nil {
 		return nil, err
 	}
 	return json.Marshal(assertion)
@@ -288,8 +290,8 @@ func (s *Service) BeginLogin(ctx context.Context, userID, name, displayName stri
 
 // FinishLogin verifies the assertion response, updates the signature counter,
 // and returns nil on success. The caller is responsible for issuing tokens.
-func (s *Service) FinishLogin(ctx context.Context, userID, name, displayName string, responseBody []byte) error {
-	session, err := s.loadSession(ctx, loginSessionKey(userID))
+func (s *Service) FinishLogin(ctx context.Context, userID, name, displayName, ceremony string, responseBody []byte) error {
+	session, err := s.loadSession(ctx, loginSessionKey(userID, ceremony))
 	if err != nil {
 		return err
 	}
@@ -425,5 +427,7 @@ func (s *Service) loadSession(ctx context.Context, key string) (gowebauthn.Sessi
 }
 
 func regSessionKey(userID string) string   { return "webauthn:reg:" + userID }
-func loginSessionKey(userID string) string { return "webauthn:login:" + userID }
+func loginSessionKey(userID, ceremony string) string {
+	return "webauthn:login:" + userID + ":" + ceremony
+}
 func discoSessionKey(ceremonyID string) string { return "webauthn:disco:" + ceremonyID }

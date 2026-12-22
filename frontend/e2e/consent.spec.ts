@@ -6,12 +6,9 @@ import { test, expect } from "@playwright/test";
 // Route: /oauth2/consent (not /auth/consent — consent is a separate route tree)
 
 const BASE_PARAMS =
-  "client_id=demo-client" +
-  "&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback" +
-  "&scope=openid%20profile%20email" +
-  "&state=abc123" +
-  "&code_challenge=challenge" +
-  "&code_challenge_method=S256";
+  "request_id=demo-request" +
+  "&client_id=demo-client" +
+  "&scope=openid%20profile%20email";
 
 function mockClientInfo(page: Parameters<Parameters<typeof test>[1]>[0], name = "My App") {
   return page.route("**/oauth2/clients/**", (route) =>
@@ -59,7 +56,7 @@ test.describe("Consent page — structure", () => {
   test("shows no scope list when scope param is absent", async ({ page }) => {
     await mockClientInfo(page);
     await page.goto(
-      "/oauth2/consent?client_id=demo-client&redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcallback",
+      "/oauth2/consent?request_id=demo-request&client_id=demo-client",
     );
 
     await expect(page.getByText("Requested Permissions:")).not.toBeVisible();
@@ -93,6 +90,7 @@ test.describe("Consent page — authorize", () => {
     expect(consentRequests).toHaveLength(1);
     const req = consentRequests[0] as Record<string, unknown>;
     expect(req.approved).toBe(true);
+    expect(req.request_id).toBe("demo-request");
     expect(req.client_id).toBe("demo-client");
     expect(req.scopes).toEqual(["openid", "profile", "email"]);
   });

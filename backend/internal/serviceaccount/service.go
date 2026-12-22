@@ -22,8 +22,9 @@ type serviceAccountRepository interface {
 	Revoke(ctx context.Context, id string) error
 	SetActive(ctx context.Context, id string, active bool) error
 	CheckSecret(hash, secret string) bool
-	RotateSecret(ctx context.Context, id string, revokeOld bool) (*ServiceAccount, string, error)
-	Scopes(ctx context.Context, id string) ([]string, error)
+	// RotateSecret asks authorize with the account's scopes, which cannot change
+	// until the new secret is stored. An error from it stops the rotation.
+	RotateSecret(ctx context.Context, id string, revokeOld bool, authorize func(scopes []string) error) (*ServiceAccount, string, error)
 }
 
 type Service struct {
@@ -105,14 +106,12 @@ func (s *Service) CheckSecret(hash, secret string) bool {
 // account can, so the caller must hold all of its scopes, as for creating one.
 // The old secret keeps working for one hour unless revokeOld is set.
 func (s *Service) RotateSecret(ctx context.Context, id string, caller *auth.Claims, revokeOld bool) (*ServiceAccount, string, error) {
-	scopes, err := s.repo.Scopes(ctx, id)
-	if err != nil {
-		return nil, "", err
-	}
-	for _, scope := range scopes {
-		if !callerHolds(caller, scope) {
-			return nil, "", fmt.Errorf("%w: %q", ErrForbiddenScope, scope)
+	return s.repo.RotateSecret(ctx, id, revokeOld, func(scopes []string) error {
+		for _, scope := range scopes {
+			if !callerHolds(caller, scope) {
+				return fmt.Errorf("%w: %q", ErrForbiddenScope, scope)
+			}
 		}
-	}
-	return s.repo.RotateSecret(ctx, id, revokeOld)
+		return nil
+	})
 }

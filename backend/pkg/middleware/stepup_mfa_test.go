@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -13,12 +14,13 @@ import (
 )
 
 type mockMFAChecker struct {
-	enabled bool
-	valid   bool
+	enabled    bool
+	enabledErr error
+	valid      bool
 }
 
-func (m *mockMFAChecker) IsEnabled(ctx context.Context, userID string) bool {
-	return m.enabled
+func (m *mockMFAChecker) IsEnabled(ctx context.Context, userID string) (bool, error) {
+	return m.enabled, m.enabledErr
 }
 
 func (m *mockMFAChecker) Validate(ctx context.Context, userID, code string) bool {
@@ -33,7 +35,7 @@ func (m *mockMFAChecker) Setup(ctx context.Context, userID, email, currentCode s
 	return "", "", nil, nil
 }
 
-func (m *mockMFAChecker) VerifyAndEnable(ctx context.Context, userID, code string) error {
+func (m *mockMFAChecker) VerifyAndEnable(ctx context.Context, userID, code, candidate string) error {
 	return nil
 }
 
@@ -278,7 +280,51 @@ func TestRequireRecentMFAIfEnabled(t *testing.T) {
 
 type passkeyOwners map[string]bool
 
-func (p passkeyOwners) HasCredentials(_ context.Context, userID string) bool { return p[userID] }
+func (p passkeyOwners) HasCredentials(_ context.Context, userID string) (bool, error) {
+	return p[userID], nil
+}
+
+type brokenPasskeys struct{}
+
+func (brokenPasskeys) HasCredentials(context.Context, string) (bool, error) {
+	return false, errors.New("database down")
+}
+
+// A failed lookup must stop the request: whoever has a factor would otherwise be
+// treated like someone without one.
+func TestStepUp_UnknownFactorsRefuseTheRequest(t *testing.T) {
+	rdb := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+	defer rdb.Close()
+	broken := &mockMFAChecker{enabledErr: errors.New("database down")}
+	found := &mockMFAChecker{enabled: true}
+
+	for name, tc := range map[string]struct {
+		factors auth.MFAChecker
+		want    int
+	}{
+		"TOTP unknown":                 {StepUpFactors(broken, passkeyOwners{}), http.StatusServiceUnavailable},
+		"passkeys unknown":             {StepUpFactors(nil, brokenPasskeys{}), http.StatusServiceUnavailable},
+		"TOTP found, passkeys unknown": {StepUpFactors(found, brokenPasskeys{}), http.StatusForbidden},
+		"TOTP unknown, passkey found":  {StepUpFactors(broken, passkeyOwners{"user1": true}), http.StatusForbidden},
+	} {
+		for kind, mw := range map[string]func(http.Handler) http.Handler{
+			"always":     RequireRecentMFA(tc.factors, rdb, 0),
+			"if enabled": RequireRecentMFAIfEnabled(tc.factors, rdb, 0),
+		} {
+			t.Run(name+"/"+kind, func(t *testing.T) {
+				called := false
+				ctx := context.WithValue(context.Background(), ClaimsKey, &auth.Claims{UserID: "user1"})
+				req := httptest.NewRequest(http.MethodPost, "/", nil).WithContext(ctx)
+				req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "rt"})
+				rr := httptest.NewRecorder()
+				mw(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true })).ServeHTTP(rr, req)
+				if called || rr.Code != tc.want {
+					t.Errorf("status=%d called=%v want %d and no call", rr.Code, called, tc.want)
+				}
+			})
+		}
+	}
+}
 
 // A passkey is a second factor: its owner must confirm sensitive actions with
 // it, and is not locked out of them for lack of a TOTP app.

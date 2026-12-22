@@ -28,7 +28,7 @@ ZeroTrust is a self-hosted authentication platform built around a Zero Trust mod
 
 **PostgreSQL** holds all durable state: users, sessions (as refresh-token hashes), audit logs, OIDC clients, MFA secrets, WebAuthn credentials, and service accounts.
 
-**Redis** holds ephemeral, time-bound state: rate-limit counters (fixed window), progressive lockout counters, JTI blocklist entries (for instant token revocation), OIDC auth codes, OIDC refresh tokens, and MFA step-up window markers.
+**Redis** holds ephemeral, time-bound state: rate-limit counters (fixed window), progressive lockout counters, JTI blocklist entries (for instant token revocation), pending OIDC authorization requests, OIDC auth codes, OIDC refresh tokens, and MFA step-up window markers.
 
 **OpenBao / Vault** (optional) provides at-rest encryption for sensitive columns (email, TOTP secrets, audit metadata). When `BAO_ADDR` or `VAULT_ADDR` is not set, the server starts without application-level encryption and logs a warning.
 
@@ -198,6 +198,8 @@ Client App          ZeroTrust (OP)              User Browser
     │── GET /oauth2/authorize ──────────────────────▶│
     │   response_type=code, client_id, redirect_uri  │
     │                     │◀─ user logs in ──────────│
+    │                     │── store checked request (Redis, 10 min)
+    │                     │◀─ user approves it ──────│
     │                     │── store auth code (Redis, 5 min)
     │                     │── redirect to redirect_uri?code=…
     │◀─────────────────────────────────────────────── │
@@ -208,4 +210,4 @@ Client App          ZeroTrust (OP)              User Browser
 
 OIDC clients are registered in the database with a client secret (bcrypt hashed). The `/.well-known/openid-configuration` discovery document and `/.well-known/jwks.json` JWKS endpoint are public and cached for 1 hour.
 
-**OIDC refresh tokens** are stored in Redis and are single-use: each refresh consumes the old token and issues a rotated one within the same grant family (identified by a family ID). A per-user index lets the server invalidate every OIDC refresh token a user holds when all of their sessions are revoked. Consumed tokens leave a tombstone; replaying one is treated as theft and revokes the entire grant family (RFC 6819 §5.2.2.3).
+**OIDC refresh tokens** are stored in Redis and are single-use: each refresh consumes the old token and issues a rotated one within the same grant family (identified by a family ID). A per-user index lets the server invalidate every OIDC refresh token a user holds when all of their sessions are revoked. The time of that sign-out is also stored in PostgreSQL (`users.sessions_revoked_at`), and every token that goes back to an earlier approval is refused, so a token the cleanup missed is useless. Consumed tokens leave a tombstone; replaying one is treated as theft and revokes the entire grant family (RFC 6819 §5.2.2.3).

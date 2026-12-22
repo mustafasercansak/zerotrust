@@ -45,7 +45,7 @@ func (f *accessFixture) authorize(t *testing.T, target, token string) *url.URL {
 	return loc
 }
 
-const authorizeURL = "/oauth2/authorize?client_id=stub-client&redirect_uri=http%3A%2F%2Flocalhost%2Fcb&response_type=code"
+const authorizeURL = "/oauth2/authorize?client_id=stub-client&redirect_uri=http%3A%2F%2Flocalhost%2Fcb&response_type=code&code_challenge=" + pkceChallenge + "&code_challenge_method=S256"
 
 // The access token is renewed every minute, so its issue time says nothing about
 // when the user signed in.

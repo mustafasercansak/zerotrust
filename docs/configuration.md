@@ -129,7 +129,7 @@ The allowed origins for WebAuthn ceremonies are derived from `CORS_ALLOWED_ORIGI
 
 | Variable | Default | Description |
 |---|---|---|
-| `GEOIP_DB_PATH` | `./GeoLite2-City.mmdb` | Path to the MaxMind GeoLite2 City database file. When the file is absent, GeoIP lookups are skipped and anomaly detection (impossible travel, location in alerts) is disabled. Download from [maxmind.com](https://www.maxmind.com/en/geolite2/signup). |
+| `GEOIP_DB_PATH` | `./GeoLite2-City.mmdb` | Path to the MaxMind GeoLite2 City database file. When the file is absent, GeoIP lookups are skipped and anomaly detection (impossible travel, location in alerts) is disabled. A non-empty `country_allowlist` then refuses every public address. Download from [maxmind.com](https://www.maxmind.com/en/geolite2/signup). |
 
 ---
 
@@ -137,7 +137,7 @@ The allowed origins for WebAuthn ceremonies are derived from `CORS_ALLOWED_ORIGI
 
 | Variable | Default | Description |
 |---|---|---|
-| `OIDC_ISSUER_URL` | `http://localhost:8080` | The issuer URL embedded in OIDC tokens and the discovery document. Must be the public URL under which clients reach `/.well-known/openid-configuration`. The default is only used when `DEV_MODE=true`; otherwise the server refuses to start with it unset. The production compose file sets it from `PUBLIC_ORIGIN`. |
+| `OIDC_ISSUER_URL` | `http://localhost:8080` | The issuer URL embedded in OIDC tokens and the discovery document. Must be the public URL under which clients reach `/.well-known/openid-configuration`. The default is only used when `DEV_MODE=true`; otherwise the server refuses to start with it unset. The production compose file sets it from `PUBLIC_ORIGIN` and does not start without that variable. |
 
 ---
 
@@ -145,7 +145,7 @@ The allowed origins for WebAuthn ceremonies are derived from `CORS_ALLOWED_ORIGI
 
 | Variable | Default | Description |
 |---|---|---|
-| `DPOP_EXPECTED_ORIGIN` | _(empty)_ | When set, enables `htu` host binding in DPoP proof validation. Set to the external API origin (e.g., `https://api.example.com`). When empty, host binding is not enforced. |
+| `DPOP_EXPECTED_ORIGIN` | origin of `OIDC_ISSUER_URL` | The scheme and host that the `htu` claim of a DPoP proof must carry, e.g. `https://api.example.com`. Set it when service accounts reach the API under another address than the issuer. With `DEV_MODE=true` the default is empty and only the path is checked. |
 
 ---
 
@@ -207,5 +207,5 @@ Before going to production, verify:
 - [ ] `OIDC_ISSUER_URL` is the public backend URL (`make up-prod` takes it from `PUBLIC_ORIGIN`)
 - [ ] `PUBLIC_APP_URL` is the public frontend URL
 - [ ] `SMTP_HOST` is configured so security alert emails are delivered
-- [ ] `GEOIP_DB_PATH` points to a valid MaxMind database for anomaly detection
+- [ ] `GEOIP_DB_PATH` points to a valid MaxMind database for anomaly detection and `country_allowlist`
 - [ ] `REGISTRATION_ENABLED=false` unless intentional

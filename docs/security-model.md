@@ -34,7 +34,7 @@ It is **not** designed to protect against:
 
 **Refresh tokens** are 256-bit random opaques. Only their SHA-256 hash is stored in PostgreSQL. The server never holds the plaintext token after issuing it. On each use, the token is rotated atomically (`SELECT … FOR UPDATE`): the old hash is retained as a revoked row (`revoked_reason='rotation'`) and a new one issued. If a rotation-revoked hash is presented again, every session for that user is immediately revoked — this surfaces token theft. Tokens revoked for other reasons (logout, admin action, cleanup) simply fail on replay.
 
-**DPoP (RFC 9449)** binds a service-account token to a client-held asymmetric key. Clients prove possession of the private key on each request. A stolen DPoP-bound token is unusable without the corresponding key. Each proof names the access token it belongs to (`ath`) and works once; when Redis is down, repeats cannot be recognised and proofs are refused. An account with `dpop_required` gets no unbound tokens. Tokens of OIDC clients are plain bearer tokens; DPoP is not supported there.
+**DPoP (RFC 9449)** binds a service-account token to a client-held asymmetric key. Clients prove possession of the private key on each request. A stolen DPoP-bound token is unusable without the corresponding key. Each proof names the access token it belongs to (`ath`) and works once; when Redis is down, repeats cannot be recognised and proofs are refused. An account with `dpop_required` gets no unbound tokens, and unbound ones issued before the flag was set stop working at once. Outside `DEV_MODE` a proof must name this server's public origin ([`DPOP_EXPECTED_ORIGIN`](configuration.md#dpop-rfc-9449)), so one made for another server is refused. Tokens of OIDC clients are plain bearer tokens; DPoP is not supported there.
 
 ### 2. Cookie Security
 
@@ -67,7 +67,7 @@ Login, forgot-password, and registration endpoints are designed not to reveal wh
 Failed login attempts are counted in Redis twice, ignoring letter case and surrounding spaces in the email address like the account lookup does:
 
 - **per account and client address** (IPv6 by /64). Reaching `max_login_attempts` (default 5) locks the account for that address only, so somebody who keeps guessing does not lock the owner out elsewhere.
-- **per account over all addresses**. Reaching ten times `max_login_attempts` locks the account for everybody, which stops guessing that is spread over many addresses.
+- **per account over all addresses**. Reaching ten times `max_login_attempts` locks the account for every address from which nobody completed a login to it in the last 30 days. This stops guessing that is spread over many addresses without locking the owner out where they usually sign in; there only the per-address counter applies. An owner at a new address has to wait, sign in with a passkey instead of the password, or be unlocked by an administrator.
 
 The lockout schedule, counted from the threshold (attempt numbers for the per-address counter with the default of 5):
 
@@ -114,7 +114,9 @@ When `risk_based_auth_enabled = false`, scores are calculated and logged but no 
 
 #### First-time MFA setup during sign-in
 
-When MFA is demanded (by `global_mfa_required` or by the risk score) from an account that has neither a TOTP app nor a passkey, the password alone does not reveal a TOTP secret: whoever stole the password could otherwise enroll their own app. The login answers `mfa_enrollment_required` and emails a 6-digit code to the account's address. `POST /api/v1/auth/mfa/enroll` exchanges that code for the secret and the recovery codes. The code expires after 10 minutes and is good for one attempt; a wrong one ends the pending login and counts towards the lockout.
+When MFA is demanded (by `global_mfa_required` or by the risk score) from an account that has neither a TOTP app nor a passkey, the password alone does not reveal a TOTP secret: whoever stole the password could otherwise enroll their own app. The login answers `mfa_enrollment_required` and emails a 6-digit code to the account's address. `POST /api/v1/auth/mfa/enroll` exchanges that code for the secret and the recovery codes. The code expires after 10 minutes and is good for one attempt; a wrong one ends the pending login and counts towards the lockout. Only the secret shown for this login can complete it: when two setups run side by side, the one that was replaced is refused.
+
+If no second factor can be set up because `MFA_ENABLED` is `false`, a login that needs one is refused with `503 mfa_enrollment_unavailable`. A login is also refused, with a server error, when the user's second factors cannot be read: the password alone must not be enough just because the database failed.
 
 This needs working email delivery. With `DEV_MODE` and no `SMTP_HOST` the code is not delivered or logged, so set up MFA from the dashboard before turning `global_mfa_required` on. The same applies to accounts whose address cannot receive mail.
 
@@ -156,9 +158,9 @@ A Content-Security-Policy (`default-src 'self'; script-src 'self'; style-src 'se
 
 Sensitive admin operations (role changes, session revocation, OIDC client management, settings changes, service account mutations, user creation) require re-verification of MFA within the last 10 minutes. Self-service MFA management (`/mfa/setup`, `/mfa/verify`, `/mfa/disable`) and passkey registration/deletion require the same recent proof for users who already have a second factor. A TOTP app and a passkey count equally, here and for approving an OIDC consent. This limits the blast radius of a hijacked admin session: even with a valid access token, the attacker cannot perform high-impact actions without the second factor.
 
-Step-up state is stored in Redis with a 10-minute TTL, bound to the session's current refresh token. When that token rotates, the proof moves to the new one with its remaining lifetime, so a refresh neither loses nor extends it. The frontend prompts for a TOTP code (`POST /api/v1/mfa/step-up`) or a passkey (`POST /api/v1/webauthn/step-up/begin` and `/finish`) before retrying the protected action.
+Step-up state is stored in Redis with a 10-minute TTL, bound to the session's current refresh token. When that token rotates, the proof moves to the new one with its remaining lifetime, so a refresh neither loses nor extends it. This also holds when the refresh happens while the code is being checked. A passkey confirmation belongs to the session it was started in and cannot be exchanged with a passkey login of the same user. The frontend prompts for a TOTP code (`POST /api/v1/mfa/step-up`) or a passkey (`POST /api/v1/webauthn/step-up/begin` and `/finish`) before retrying the protected action.
 
-Step-up validation fails closed when the Redis replay store is unavailable. Backup recovery codes are single-use and consumed atomically under a row lock (`SELECT … FOR UPDATE`), so two concurrent requests presenting the same code cannot both succeed.
+Step-up validation fails closed when the Redis replay store is unavailable. When the user's second factors cannot be read, the request answers `503 mfa_unavailable` instead of treating the user as one without a second factor. Backup recovery codes are single-use and consumed atomically under a row lock (`SELECT … FOR UPDATE`), so two concurrent requests presenting the same code cannot both succeed.
 
 ### 11. RBAC and Permissions
 
@@ -170,7 +172,7 @@ Admin users hold all permissions. Custom roles can be created with granular perm
 
 When `ip_allowlist` (CIDR list) or `country_allowlist` (two-letter country code list) are configured in system settings, logins from IPs or countries not on the list are rejected with `ip_not_allowed` or `country_not_allowed` before password verification. This does not prevent enumeration via timing because it fires before bcrypt, but the error code is intentionally distinct so admins can tune allowlists without confusion.
 
-A client address that cannot be read is refused by both lists. An address without a known country, private addresses, and the networks in `INTERNAL_NETWORKS` pass the country list. If the settings cannot be read, the last known lists stay in force; the server does not start without having read them once. When a trusted proxy sends an `X-Real-IP` that is not an IP address, the request is answered with `400 invalid_client_address`.
+A client address that cannot be read is refused by both lists. Private addresses and the networks in `INTERNAL_NETWORKS` pass the country list. Any other address needs a known country: without a GeoIP database, or when the database has no country for the address, a non-empty country list refuses it. The server logs an error at startup when the list is set and there is no database. If the settings cannot be read, the last known lists stay in force, including a value that was just saved on this server; the server does not start without having read them once. When a trusted proxy sends an `X-Real-IP` that is not an IP address, the request is answered with `400 invalid_client_address`.
 
 The same lists apply to authenticated requests, to service accounts asking for a token, and to the OIDC authorize and consent steps.
 
@@ -180,13 +182,21 @@ When `device_trust_enabled = true`, the server validates the client's reported O
 
 `GET /oauth2/authorize` is a plain page navigation that carries no device details, so it checks the account, IP and country only. The consent call that follows, and which actually grants access, applies the device policy too.
 
+#### OIDC Authorization Requests
+
+The authorize endpoint checks a request once and keeps it in Redis for 10 minutes. The consent page only receives its ID, and the consent call can approve or deny exactly that request: the redirect address, scopes, PKCE challenge, nonce and state come from the stored request. It must come from the same user, signed in at least as recently as when the request was checked, and works once.
+
+When a client asks for a new sign-in (`prompt=login` or `max_age`), the server also remembers when it sent the user to the login page. Only a sign-in after that moment completes the request, once. Nothing in the address can replace it.
+
+A client without a stored secret is public and must use PKCE, whatever secret it sends. Codes are only sent to registered addresses that follow the [redirect URI rules](api.md#admin--oidc-clients), also when the address was registered before the rules existed.
+
 #### Ending Access for OIDC Clients
 
-Access tokens issued to OIDC clients live one hour. `/oauth2/userinfo` and `/oauth2/introspect` therefore check the account on every call: tokens of a deleted or deactivated user are refused at once. Signing a user out everywhere (password change or reset, admin revoke-all, refresh-token reuse) also invalidates the access tokens and pending authorization codes issued before it. A client that verifies tokens only locally, by signature, does not notice this until the token expires; it should call introspection when that matters.
+Access tokens issued to OIDC clients live one hour. `/oauth2/userinfo` and `/oauth2/introspect` therefore check the account on every call: tokens of a deleted or deactivated user are refused at once. Signing a user out everywhere (password change or reset, admin revoke-all, refresh-token reuse) also invalidates the access tokens, refresh tokens and pending authorization codes that go back to a sign-in or approval before it. The time of the sign-out is stored with the user in PostgreSQL (`users.sessions_revoked_at`), in the same transaction as a password reset, so it holds even if Redis is down at that moment. A login or a refresh that was already under way with the old password is refused as well. A client that verifies tokens only locally, by signature, does not notice this until the token expires; it should call introspection when that matters.
 
 ### 14. Audit Log
 
-Every security-relevant event is written to `audit_logs` with user ID, action, resource, IP address, user agent, and a metadata JSONB blob. Changes to roles, user status, settings and service accounts record the old and the new value; a bulk status change records the user IDs and the new status. Webhook addresses are shortened to the host name because they often contain a token. The audit log is append-only from the application's perspective (no update or delete endpoints). Entries can be exported as CSV.
+Every security-relevant event is written to `audit_logs` with user ID, action, resource, IP address, user agent, and a metadata JSONB blob. Changes to roles, user status, settings and service accounts record the old and the new value; a bulk status change records the old status of every user and the new one. A change that could not be stored is recorded with its error status, not as a change. Webhook addresses are shortened to the host name because they often contain a token. The audit log is append-only from the application's perspective (no update or delete endpoints). Entries can be exported as CSV.
 
 Webhook delivery allows real-time forwarding of audit events to a SIEM or alerting system.
 

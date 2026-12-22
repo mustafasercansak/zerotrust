@@ -99,3 +99,68 @@ func TestLockout_OldFailuresAreForgotten(t *testing.T) {
 		t.Fatalf("one recent failure locked the account: %v", err)
 	}
 }
+
+// Anybody can fail often enough to lock the account; that must not keep the owner
+// out where they usually sign in.
+func TestLockout_AccountLockSparesTheOwnersAddress(t *testing.T) {
+	svc, _ := newLockoutService(t)
+	const home = "198.51.100.7:1"
+	if err := tryLogin(svc, "right", home); err != nil {
+		t.Fatalf("first login: %v", err)
+	}
+	for i := 0; i < 50; i++ {
+		_ = tryLogin(svc, "wrong", fmt.Sprintf("203.0.113.%d:1", i+1))
+	}
+	if err := tryLogin(svc, "right", home); err != nil {
+		t.Errorf("owner at the usual address: %v", err)
+	}
+	if err := tryLogin(svc, "right", "192.0.2.1:1"); !isLocked(err) {
+		t.Errorf("unknown address: err=%v want AccountLockedError", err)
+	}
+	// Its own failures still count there.
+	for i := 0; i < 5; i++ {
+		_ = tryLogin(svc, "wrong", home)
+	}
+	if err := tryLogin(svc, "right", home); !isLocked(err) {
+		t.Errorf("guessing from the usual address: err=%v want AccountLockedError", err)
+	}
+}
+
+// beforeCommand runs a function once, before the first command with that name.
+type beforeCommand struct {
+	name string
+	run  func()
+}
+
+func (h *beforeCommand) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h *beforeCommand) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (h *beforeCommand) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if h.run != nil && cmd.Name() == h.name {
+			run := h.run
+			h.run = nil
+			run()
+		}
+		return next(ctx, cmd)
+	}
+}
+
+// A counter that expires while it is being corrected must not come back below
+// zero and without an end: that would give guesses away for free.
+func TestLockout_ExpiringCounterDoesNotTurnNegative(t *testing.T) {
+	svc, mr := newLockoutService(t)
+	const ip = "198.51.100.7:1"
+	for i := 0; i < 3; i++ {
+		_ = tryLogin(svc, "wrong", ip)
+	}
+	svc.rdb.AddHook(&beforeCommand{name: "decrby", run: func() { mr.Del(failKey("user@example.com")) }})
+	if err := tryLogin(svc, "right", ip); err != nil {
+		t.Fatalf("login: %v", err)
+	}
+	if mr.Exists(failKey("user@example.com")) {
+		value, _ := mr.Get(failKey("user@example.com"))
+		t.Errorf("account counter=%s ttl=%s want none", value, mr.TTL(failKey("user@example.com")))
+	}
+}

@@ -247,11 +247,15 @@ func (r *Repository) CheckReuse(ctx context.Context, hash string) (string, error
 	return userID, nil
 }
 
-// RevokeAllForUser revokes every active session belonging to the given user.
-// When an OIDC refresh revoker is configured, the user's OIDC refresh tokens
-// are invalidated too (#82).
+// RevokeAllForUser signs the user out everywhere. The time kept in
+// users.sessions_revoked_at also ends what this statement cannot see: a session
+// that a concurrent refresh is just creating, and OIDC grants (#82). The OIDC
+// refresh revoker, when configured, removes the stored tokens.
 func (r *Repository) RevokeAllForUser(ctx context.Context, userID string) error {
 	_, err := r.db.Exec(ctx, `
+		WITH signed_out AS (
+			UPDATE users SET sessions_revoked_at = clock_timestamp() WHERE id = $1
+		)
 		UPDATE sessions SET is_revoked = true, revoked_reason = 'mass_revoke'
 		WHERE user_id = $1 AND is_revoked = false
 	`, userID)

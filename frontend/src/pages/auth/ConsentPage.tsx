@@ -24,12 +24,8 @@ export default function ConsentPage() {
   const { runWithStepUp, stepUpOpen, stepUpError, stepUpSubmitting, handleStepUpSubmit, handleStepUpPasskey, handleStepUpClose } = useStepUp();
 
   const clientID = searchParams.get("client_id") || "";
-  const redirectURI = searchParams.get("redirect_uri") || "";
+  const requestID = searchParams.get("request_id") || "";
   const scopeStr = searchParams.get("scope") || "";
-  const state = searchParams.get("state") || "";
-  const codeChallenge = searchParams.get("code_challenge") || "";
-  const codeChallengeMethod = searchParams.get("code_challenge_method") || "";
-  const nonce = searchParams.get("nonce") || "";
 
   const scopes = scopeStr ? scopeStr.split(" ") : [];
 
@@ -42,13 +38,9 @@ export default function ConsentPage() {
 
   async function submitConsent(approved: boolean) {
     return api.submitConsent({
+      request_id: requestID,
       client_id: clientID,
-      redirect_uri: redirectURI,
       scopes,
-      code_challenge: codeChallenge,
-      code_challenge_method: codeChallengeMethod,
-      nonce,
-      state,
       approved,
     });
   }

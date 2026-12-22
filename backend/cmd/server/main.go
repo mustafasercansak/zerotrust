@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -311,6 +312,10 @@ func run(ctx context.Context, cfg config) error {
 	})
 	geoipSvc := geoip.NewService(cfg.GeoIPDBPath)
 	geoipSvc.SetInternalNetworks(cfg.InternalNetworks)
+	if settingsCache.GetString(rootCtx, "country_allowlist", "") != "" && !geoipSvc.Available() {
+		slog.Error("country_allowlist is set but there is no GeoIP database: " +
+			"every public address outside INTERNAL_NETWORKS will be refused")
+	}
 	sessionRepo.SetGeoIP(geoipSvc)
 	authSvc.ConfigureSecurityAnomalies(geoipSvc, resilientMailer)
 	auditRepo.SetIPLocator(func(ip string) (string, string) {
@@ -648,13 +653,21 @@ func run(ctx context.Context, cfg config) error {
 						http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
 						return
 					}
-					if err := userSvc.UpdatePassword(r.Context(), claims.UserID, string(newHash)); err != nil {
+					err = userSvc.UpdatePassword(r.Context(), claims.UserID, profile.PasswordHash, string(newHash))
+					if errors.Is(err, user.ErrPasswordChanged) {
+						// A reset or another change came first.
+						http.Error(w, `{"error":"wrong_password"}`, http.StatusUnauthorized)
+						return
+					}
+					if err != nil {
 						http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
 						return
 					}
-					// Revoke all sessions so any stolen session cannot outlive the password
-					// change. Consistent with the password-reset-via-email flow.
-					_ = sessionRepo.RevokeAllForUser(r.Context(), claims.UserID)
+					// The change already ended every session and OIDC grant; this closes
+					// the open event streams and cleans up the stored tokens.
+					if err := sessionRepo.RevokeAllForUser(context.WithoutCancel(r.Context()), claims.UserID); err != nil {
+						slog.Error("password change: cleaning up the old sign-ins failed", "user_id", claims.UserID, "error", err)
+					}
 					// Notify the user that their password was changed regardless of their
 					// notification preference — this is a security-critical alert.
 					if ml != nil {
@@ -1226,6 +1239,16 @@ func loadConfig() (config, error) {
 		}
 		oidcIssuerURL = "http://localhost:8080"
 	}
+	// Without an origin a DPoP proof made for another server with the same paths
+	// would be accepted here.
+	dpopOrigin := getEnv("DPOP_EXPECTED_ORIGIN", "")
+	if dpopOrigin == "" && !devMode {
+		issuer, err := url.Parse(oidcIssuerURL)
+		if err != nil || issuer.Scheme == "" || issuer.Host == "" {
+			return config{}, fmt.Errorf("OIDC_ISSUER_URL must be an absolute URL")
+		}
+		dpopOrigin = issuer.Scheme + "://" + issuer.Host
+	}
 	origins, err := parseCORSOrigins(getEnv("CORS_ALLOWED_ORIGINS", "http://localhost:3000"))
 	if err != nil {
 		return config{}, err
@@ -1335,7 +1358,7 @@ func loadConfig() (config, error) {
 		SMTPUser:                 getEnv("SMTP_USER", ""),
 		SMTPPassword:             getEnv("SMTP_PASSWORD", ""),
 		PublicAppURL:             getEnv("PUBLIC_APP_URL", "http://localhost:3000"),
-		DPoPExpectedOrigin:       getEnv("DPOP_EXPECTED_ORIGIN", ""),
+		DPoPExpectedOrigin:       dpopOrigin,
 		WebAuthnRPID:             getEnv("WEBAUTHN_RP_ID", "localhost"),
 		WebAuthnRPDisplayName:    getEnv("WEBAUTHN_RP_DISPLAY_NAME", "ZeroTrust"),
 		GeoIPDBPath:              getEnv("GEOIP_DB_PATH", "./GeoLite2-City.mmdb"),

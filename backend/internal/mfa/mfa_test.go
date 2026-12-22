@@ -2,6 +2,7 @@ package mfa
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -68,12 +69,12 @@ func TestMFAIntegration(t *testing.T) {
 	}
 
 	// 2. Validate pending secret
-	if svc.IsEnabled(ctx, u.ID) {
-		t.Fatal("Should not be enabled")
+	if enabled, err := svc.IsEnabled(ctx, u.ID); err != nil || enabled {
+		t.Fatalf("IsEnabled=(%v, %v), should not be enabled", enabled, err)
 	}
 
 	// Try verifying with invalid code
-	err = svc.VerifyAndEnable(ctx, u.ID, "000000")
+	err = svc.VerifyAndEnable(ctx, u.ID, "000000", "")
 	if err == nil {
 		t.Fatal("Expected error with invalid code")
 	}
@@ -88,9 +89,14 @@ func TestMFAIntegration(t *testing.T) {
 	}
 
 	// Disable
-	repo.Enable(ctx, u.ID)
-	if !repo.IsEnabled(ctx, u.ID) {
-		t.Fatal("Should be enabled")
+	if err := repo.Enable(ctx, u.ID, "replaced"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("enabling a replaced candidate: err=%v want ErrNotFound", err)
+	}
+	if err := repo.Enable(ctx, u.ID, "enc"); err != nil {
+		t.Fatalf("Enable failed: %v", err)
+	}
+	if enabled, err := repo.IsEnabled(ctx, u.ID); err != nil || !enabled {
+		t.Fatalf("IsEnabled=(%v, %v), should be enabled", enabled, err)
 	}
 
 	err = svc.Disable(ctx, u.ID, "000000")
@@ -103,7 +109,7 @@ func TestMFAIntegration(t *testing.T) {
 
 type mockRepo struct{ store }
 
-func (m mockRepo) IsEnabled(ctx context.Context, userID string) bool { return false }
+func (m mockRepo) IsEnabled(ctx context.Context, userID string) (bool, error) { return false, nil }
 
 // TestRecoveryCodeConcurrentUse verifies that concurrent validation of the
 // same recovery code succeeds exactly once: consumption is atomic under a
@@ -124,7 +130,11 @@ func TestRecoveryCodeConcurrentUse(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Setup failed: %v", err)
 	}
-	if err := repo.Enable(ctx, u.ID); err != nil {
+	pendingEnc, err := repo.PendingSecretEnc(ctx, u.ID)
+	if err != nil {
+		t.Fatalf("PendingSecretEnc failed: %v", err)
+	}
+	if err := repo.Enable(ctx, u.ID, pendingEnc); err != nil {
 		t.Fatalf("Enable failed: %v", err)
 	}
 

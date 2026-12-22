@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/redis/go-redis/v9"
+	"github.com/zerotrust/backend/internal/auth"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
 )
 
@@ -20,8 +22,8 @@ type service interface {
 	ListCredentials(ctx context.Context, userID string) ([]CredentialMeta, error)
 	DeleteCredential(ctx context.Context, id, userID string) error
 	RenameCredential(ctx context.Context, id, userID, name string) error
-	BeginLogin(ctx context.Context, userID, name, displayName string) (json.RawMessage, error)
-	FinishLogin(ctx context.Context, userID, name, displayName string, responseBody []byte) error
+	BeginLogin(ctx context.Context, userID, name, displayName, ceremony string) (json.RawMessage, error)
+	FinishLogin(ctx context.Context, userID, name, displayName, ceremony string, responseBody []byte) error
 }
 
 type notifier interface {
@@ -117,6 +119,13 @@ func (h *Handler) RegisterFinish(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// stepUpCeremony ties a confirmation to the session it was started in. The time of
+// the sign-in stays the same when the session is refreshed between the two calls,
+// unlike its tokens.
+func stepUpCeremony(claims *auth.Claims) string {
+	return "step-up:" + strconv.FormatInt(claims.AuthenticatedAt().Unix(), 10)
+}
+
 // POST /api/v1/webauthn/step-up/begin — start confirming the signed-in user with
 // one of their passkeys before a sensitive action.
 func (h *Handler) StepUpBegin(w http.ResponseWriter, r *http.Request) {
@@ -125,7 +134,7 @@ func (h *Handler) StepUpBegin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "unauthorized")
 		return
 	}
-	options, err := h.svc.BeginLogin(r.Context(), claims.UserID, claims.Email, claims.Email)
+	options, err := h.svc.BeginLogin(r.Context(), claims.UserID, claims.Email, claims.Email, stepUpCeremony(claims))
 	switch {
 	case err == nil:
 		w.Header().Set("Content-Type", "application/json")
@@ -160,7 +169,7 @@ func (h *Handler) StepUpFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.svc.FinishLogin(r.Context(), claims.UserID, claims.Email, claims.Email, req.Credential); err != nil {
+	if err := h.svc.FinishLogin(r.Context(), claims.UserID, claims.Email, claims.Email, stepUpCeremony(claims), req.Credential); err != nil {
 		code := "invalid_credential"
 		if errors.Is(err, ErrSessionNotFound) {
 			code = "ceremony_expired"

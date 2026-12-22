@@ -290,4 +290,15 @@ func TestRevokeAllForUser_InvokesOIDCRevoker(t *testing.T) {
 	if len(fake.called) != 1 || fake.called[0] != userID {
 		t.Errorf("OIDC revoker calls = %v, want exactly [%s]", fake.called, userID)
 	}
+	var revoked, signedOut bool
+	if err := pool.QueryRow(ctx, `
+		SELECT s.is_revoked, u.sessions_revoked_at >= s.authenticated_at
+		FROM sessions s JOIN users u ON u.id = s.user_id
+		WHERE s.refresh_token_hash = $1
+	`, hashTok("oidc-hook-tok")).Scan(&revoked, &signedOut); err != nil {
+		t.Fatalf("read back: %v", err)
+	}
+	if !revoked || !signedOut {
+		t.Errorf("revoked=%v signedOut=%v want both", revoked, signedOut)
+	}
 }

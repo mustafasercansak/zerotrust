@@ -307,7 +307,7 @@ zerotrust/
 | GET | `/.well-known/jwks.json` | JSON Web Key Set (shared with auth) |
 | GET | `/oauth2/authorize` | Authorization endpoint — redirects to login then consent; supports `prompt`, `max_age`, `code_challenge` |
 | POST | `/oauth2/token` | Token endpoint — `authorization_code` and `refresh_token` grants |
-| POST | `/oauth2/consent` | Consent submission — approves or denies a pending authorization request |
+| POST | `/api/v1/oauth2/consent` | Consent submission — approves or denies a pending authorization request |
 | POST | `/oauth2/revoke` | Token revocation (RFC 7009) — revokes access or refresh tokens |
 | GET | `/oauth2/userinfo` | Returns OIDC claims for a Bearer access token |
 | POST | `/oauth2/introspect` | Token introspection (RFC 7662) — returns active status and claims |
@@ -429,8 +429,8 @@ Security policies and session limits are fetched and cached dynamically from the
 |---|---:|---|---|
 | `max_sessions_per_user` | `5` | `1` to `20` | Cap on the number of concurrent active sessions allowed per user account. |
 | `password_complexity` | `low` | `low` / `medium` / `strong` | Rules for new user passwords (low: min 8 chars; medium: min 8 + letter/digit; strong: min 8 + mixed case/digit/symbol). |
-| `max_login_attempts` | `5` | `1` to `20` | Limit of consecutive failed attempts before triggering progressive temporary lockout. |
-| `global_mfa_required` | `false` | `true` / `false` | Force all accounts to use a second factor upon sign-in. Accounts without one set up TOTP after entering a code sent by email. |
+| `max_login_attempts` | `5` | `1` to `20` | Limit of consecutive failed attempts from one address before triggering progressive temporary lockout. Ten times as many over all addresses lock the account except where its owner usually signs in. |
+| `global_mfa_required` | `false` | `true` / `false` | Force all accounts to use a second factor upon sign-in. Accounts without one set up TOTP after entering a code sent by email; with `MFA_ENABLED=false` they cannot sign in. |
 | `session_idle_timeout_seconds` | `300` | `60` to `3600` (seconds) | Inactivity timeout window (default 5 minutes) for regular users. |
 | `session_idle_timeout_seconds_admin` | `180` | `60` to `1800` (seconds) | Stricter inactivity timeout window (default 3 minutes) for administrators. |
 | `session_absolute_timeout_seconds` | `28800` | `1800` to `172800` (seconds) | Hard cap on session lifetime (default 8 hours), forcing re-authentication once reached. |
@@ -502,8 +502,9 @@ ZeroTrust acts as a standards-compliant OpenID Connect Identity Provider. Extern
 
 **Security properties:**
 - Only S256 PKCE is accepted; plain is rejected. `code_verifier` must be 43–128 unreserved ASCII characters (RFC 7636 §4.1).
+- The consent answers a request stored by the authorize endpoint; its parameters cannot be changed afterwards. A client without a secret must use PKCE.
 - Authorization codes and refresh tokens are single-use (atomically consumed via Redis `GETDEL`).
-- `max_age` (OIDC Core §3.1.2.1) — if the session's `iat` is older than `max_age` seconds, re-authentication is forced. `max_age=0` always forces re-auth.
+- `max_age` (OIDC Core §3.1.2.1) — if the user signed in more than `max_age` seconds ago, re-authentication is forced. The server itself records that it asked for it. `max_age=0` always forces re-auth.
 - Access and ID tokens are signed with the same EdDSA key as internal tokens and verifiable via `/.well-known/jwks.json`.
 - All OIDC endpoints are rate-limited at 30 req/min per IP (token/authorize/revoke/introspect/end_session) and 100 req/min for userinfo.
 - All consent decisions, token issuances, exchanges, rotations, introspections, revocations, and logouts are written to the immutable audit log.
@@ -512,7 +513,7 @@ ZeroTrust acts as a standards-compliant OpenID Connect Identity Provider. Extern
 
 ### 8. DPoP (Demonstrating Proof-of-Possession, RFC 9449)
 Service accounts can bind their tokens to a key of their own. An account marked `dpop_required` only gets bound tokens; for the others the proof is optional:
-- **Proof Validation**: The client signs an ephemeral JWT proof using a private key and includes it in the `DPoP` request header. The server validates this proof's signature, HTTP method (`htm`), and path (`htu`).
+- **Proof Validation**: The client signs an ephemeral JWT proof using a private key and includes it in the `DPoP` request header. The server validates this proof's signature, HTTP method (`htm`), and address (`htu`; outside `DEV_MODE` including the public origin).
 - **Token Binding**: The backend extracts the public key from the proof, computes its thumbprint (JWK JKT, RFC 7638), and binds the issued access token by embedding this thumbprint as a confirmation claim (`cnf.jkt`).
 - **Access Verification**: On protected endpoints, the middleware validates the client's DPoP proof signature and ensures the public key's thumbprint matches the `cnf.jkt` embedded in the access token. The proof must also carry the token's hash (`ath`), and each proof works once. This makes the token useless if stolen without the corresponding private key.
 

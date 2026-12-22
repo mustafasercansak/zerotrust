@@ -109,7 +109,7 @@ func TestUserServiceIntegration(t *testing.T) {
 	}
 
 	// Test UpdatePassword
-	err = svc.UpdatePassword(ctx, u.ID, "newhash")
+	err = svc.UpdatePassword(ctx, u.ID, u.PasswordHash, "newhash")
 	if err != nil {
 		t.Fatalf("UpdatePassword failed: %v", err)
 	}

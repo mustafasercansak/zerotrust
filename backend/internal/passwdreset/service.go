@@ -87,9 +87,8 @@ func (s *Service) SendReset(ctx context.Context, email, baseURL string) error {
 	return s.mail.SendPasswordReset(ctx, email, resetURL)
 }
 
-// Reset validates the token, updates the password, and revokes all sessions in
-// one atomic transaction, then signs the user out everywhere else: OIDC refresh
-// tokens and open event streams are not part of that transaction. Token validation and bcrypt hashing both happen
+// Reset validates the token, updates the password, and ends all sessions and OIDC
+// grants in one atomic transaction. Token validation and bcrypt hashing both happen
 // inside the repository, in that order, so an invalid token never triggers
 // bcrypt work. (ISSUE_LIST #84) If any step fails the token is not consumed
 // and the user can retry with the same link.
@@ -102,12 +101,11 @@ func (s *Service) Reset(ctx context.Context, rawToken, newPassword string) error
 		return err
 	}
 
-	// The password has changed and the token is spent, so this must not depend on
-	// the client staying connected, and a failure must not report the link as
-	// invalid. The browser sessions are already revoked by the transaction.
+	// Nothing issued before the transaction is accepted any more. This closes the
+	// open event streams and cleans up the stored OIDC tokens, so it must not
+	// depend on the client staying connected, and a failure is only logged.
 	if err := s.sessions.RevokeAllForUser(context.WithoutCancel(ctx), userID); err != nil {
-		slog.Error("password reset: revoking the user's remaining sign-ins failed; OIDC refresh tokens may still be valid",
-			"user_id", userID, "error", err)
+		slog.Error("password reset: cleaning up the old sign-ins failed", "user_id", userID, "error", err)
 	}
 	return nil
 }

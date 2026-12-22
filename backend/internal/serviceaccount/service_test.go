@@ -113,11 +113,10 @@ func (r *fakeServiceAccountRepo) CheckSecret(hash, secret string) bool {
 	return r.checkSecretResp
 }
 
-func (r *fakeServiceAccountRepo) Scopes(context.Context, string) ([]string, error) {
-	return r.scopes, nil
-}
-
-func (r *fakeServiceAccountRepo) RotateSecret(ctx context.Context, id string, revokeOld bool) (*ServiceAccount, string, error) {
+func (r *fakeServiceAccountRepo) RotateSecret(ctx context.Context, id string, revokeOld bool, authorize func([]string) error) (*ServiceAccount, string, error) {
+	if err := authorize(r.scopes); err != nil {
+		return nil, "", err
+	}
 	r.rotateID = id
 	r.rotateRevokeOld = revokeOld
 	return r.rotateResp, r.rotateSecret, r.rotateErr

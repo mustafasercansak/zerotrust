@@ -82,3 +82,31 @@ func TestValidateDPoPProofForToken_ChecksTheTokenHash(t *testing.T) {
 		}
 	}
 }
+
+// Switching dpop_required on must not leave a stolen unbound token usable.
+func TestEvaluateAccess_DPoPRequiredRefusesUnboundTokens(t *testing.T) {
+	record := &ServiceAccountRecord{Name: "Bot", ClientSecretHash: "valid-hash", IsActive: true}
+	svc := newClientCredentialsService(t, &clientCredentialsStore{record: record})
+	evaluate := func(jkt string) error {
+		t.Helper()
+		resp, err := GenerateServiceToken(svc.ks, "svc_1", "Bot", nil, serviceTokenTTL, jkt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims, err := ValidateAccessToken(svc.ks, resp.AccessToken)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return svc.EvaluateAccess(context.Background(), claims, "10.0.0.1:1", "", nil)
+	}
+	if err := evaluate(""); err != nil {
+		t.Fatalf("unbound token of an ordinary account: %v", err)
+	}
+	record.DPoPRequired = true
+	if err := evaluate(""); !errors.Is(err, ErrInvalidToken) {
+		t.Errorf("unbound token: err=%v want ErrInvalidToken", err)
+	}
+	if err := evaluate("key-thumbprint"); err != nil {
+		t.Errorf("bound token: %v", err)
+	}
+}

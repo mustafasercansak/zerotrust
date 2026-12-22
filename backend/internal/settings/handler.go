@@ -182,8 +182,9 @@ var allowedKeys = map[string]func(string) bool{
 	},
 }
 
-type CacheInvalidator interface {
-	Invalidate(key string)
+// WriteObserver is told about every setting that was stored.
+type WriteObserver interface {
+	Written(key, value string)
 }
 
 // CallerCheck reports whether the caller of r would still get in if the setting
@@ -192,7 +193,7 @@ type CallerCheck func(r *http.Request, key, value string) bool
 
 type Handler struct {
 	repo        SettingsStore
-	cache       CacheInvalidator
+	cache       WriteObserver
 	callerCheck CallerCheck
 }
 
@@ -206,7 +207,7 @@ type SettingsStore interface {
 	Set(ctx context.Context, key, value string) error
 }
 
-func NewHandler(repo SettingsStore, cache CacheInvalidator) *Handler {
+func NewHandler(repo SettingsStore, cache WriteObserver) *Handler {
 	return &Handler{repo: repo, cache: cache}
 }
 
@@ -246,20 +247,17 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Without the old values the change is still made, only the record is poorer.
-	before, err := h.repo.All(r.Context())
-	for k, v := range req {
-		if err != nil || before[k] != v {
-			middleware.SetAuditChange(r.Context(), k, auditValue(k, before[k]), auditValue(k, v))
-		}
-	}
-
+	before, beforeErr := h.repo.All(r.Context())
 	for k, v := range req {
 		if err := h.repo.Set(r.Context(), k, v); err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error")
 			return
 		}
+		if beforeErr != nil || before[k] != v {
+			middleware.SetAuditChange(r.Context(), k, auditValue(k, before[k]), auditValue(k, v))
+		}
 		if h.cache != nil {
-			h.cache.Invalidate(k)
+			h.cache.Written(k, v)
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)

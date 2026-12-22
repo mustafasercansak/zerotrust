@@ -60,23 +60,31 @@ type UserReader interface {
 // MFAChecker is implemented by mfa.Service and injected into auth.Service.
 // When nil, MFA is disabled globally.
 type MFAChecker interface {
-	IsEnabled(ctx context.Context, userID string) bool
+	// IsEnabled returns an error when the answer is unknown. Callers must then
+	// refuse: treating it as "no factor" would let a password stand alone.
+	IsEnabled(ctx context.Context, userID string) (bool, error)
 	Validate(ctx context.Context, userID, code string) bool
 	// ValidateStepUp is the fail-closed variant of Validate for high-risk
 	// step-up checks: it rejects when the replay-protection store is
 	// unavailable instead of silently disabling single-use enforcement (#102).
 	ValidateStepUp(ctx context.Context, userID, code string) bool
 	Setup(ctx context.Context, userID, email, currentCode string) (string, string, []string, error)
-	VerifyAndEnable(ctx context.Context, userID, code string) error
+	// VerifyAndEnable activates the pending TOTP secret. candidate, when not
+	// empty, is the TOTPCandidate of the only secret that may be activated.
+	VerifyAndEnable(ctx context.Context, userID, code, candidate string) error
 }
 
 // WebAuthnVerifier is implemented by webauthn.Service and injected into
 // auth.Service. When nil, WebAuthn (passkeys) is unavailable. It drives the
 // passkey second-factor during login.
 type WebAuthnVerifier interface {
-	HasCredentials(ctx context.Context, userID string) bool
-	BeginLogin(ctx context.Context, userID, name, displayName string) (json.RawMessage, error)
-	FinishLogin(ctx context.Context, userID, name, displayName string, responseBody []byte) error
+	// HasCredentials returns an error when the answer is unknown, like
+	// MFAChecker.IsEnabled.
+	HasCredentials(ctx context.Context, userID string) (bool, error)
+	// ceremony ties the two halves together: an assertion only counts for the
+	// login or confirmation it was requested for.
+	BeginLogin(ctx context.Context, userID, name, displayName, ceremony string) (json.RawMessage, error)
+	FinishLogin(ctx context.Context, userID, name, displayName, ceremony string, responseBody []byte) error
 	// BeginDiscoverableLogin / FinishDiscoverableLogin drive passwordless
 	// (usernameless) sign-in via discoverable credentials. Finish returns the
 	// userID the authenticator identified.
@@ -262,6 +270,7 @@ func (s *Service) ConfigureWebAuthn(v WebAuthnVerifier) {
 // it returns a full TokenPair.
 func (s *Service) Login(ctx context.Context, email, password, ip, ua string, deviceInfo map[string]string) (*LoginResult, error) {
 	email = user.NormalizeEmail(email)
+	started := time.Now()
 
 	if s.settings != nil {
 		if allowlist := s.settings.GetString(ctx, "ip_allowlist", ""); !isIPAllowed(ip, allowlist) {
@@ -345,10 +354,18 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 		globalMFARequired = s.settings.GetBool(ctx, "global_mfa_required", false)
 	}
 
-	totpEnabled := s.mfa != nil && s.mfa.IsEnabled(ctx, u.ID)
-	webauthnEnabled := s.webauthn != nil && s.webauthn.HasCredentials(ctx, u.ID)
+	totpEnabled, webauthnEnabled, err := s.secondFactors(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
 	// Force TOTP setup if global MFA is required OR if adaptive MFA is triggered due to risk, and user has no MFA options configured yet
-	forceTOTPSetup := s.mfa != nil && (globalMFARequired || riskMFARequired) && !totpEnabled && !webauthnEnabled
+	forceTOTPSetup := (globalMFARequired || riskMFARequired) && !totpEnabled && !webauthnEnabled
+	if forceTOTPSetup && s.mfa == nil {
+		// A second factor is demanded and none can be set up: letting the
+		// password through would switch the requirement off.
+		slog.Error("login refused: a second factor is required but MFA_ENABLED is false", "user_id", u.ID)
+		return nil, ErrMFAEnrollmentUnavailable
+	}
 
 	if totpEnabled || webauthnEnabled || forceTOTPSetup {
 		if s.rdb == nil {
@@ -359,7 +376,7 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 			return nil, err
 		}
 
-		pending := pendingLogin{UID: u.ID, IP: ip, UA: ua, DeviceInfo: deviceInfo}
+		pending := pendingLogin{UID: u.ID, IP: ip, UA: ua, DeviceInfo: deviceInfo, StartedAt: started}
 		ttl := mfaPendingTTL
 		if forceTOTPSetup {
 			// The password alone must not be enough to choose the second factor:
@@ -399,7 +416,7 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 	// add up to a lockout.
 	s.clearFailedAttempts(ctx, email, ip)
 
-	pair, err := s.completeLogin(ctx, u, ip, ua, deviceInfo, riskScore > 0)
+	pair, err := s.completeLogin(ctx, u, started, ip, ua, deviceInfo, riskScore > 0)
 	if err != nil {
 		return nil, err
 	}
@@ -409,6 +426,22 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 		AnomalyDetails: anomalyDetails,
 		RiskScore:      riskScore,
 	}, nil
+}
+
+// secondFactors reports which second factors the user has. A login must not go on
+// when that is unknown.
+func (s *Service) secondFactors(ctx context.Context, userID string) (totp, passkey bool, err error) {
+	if s.mfa != nil {
+		if totp, err = s.mfa.IsEnabled(ctx, userID); err != nil {
+			return false, false, fmt.Errorf("read TOTP state: %w", err)
+		}
+	}
+	if s.webauthn != nil {
+		if passkey, err = s.webauthn.HasCredentials(ctx, userID); err != nil {
+			return false, false, fmt.Errorf("read passkeys: %w", err)
+		}
+	}
+	return totp, passkey, nil
 }
 
 func (s *Service) calculateRiskScore(ctx context.Context, userID, email, ip, ua string, deviceInfo map[string]string) (int, string, string) {
@@ -722,11 +755,19 @@ type pendingLogin struct {
 	IP         string            `json:"ip"`
 	UA         string            `json:"ua"`
 	DeviceInfo map[string]string `json:"device_info"`
+	// StartedAt is when the password was presented; see completeLogin.
+	StartedAt time.Time `json:"started_at"`
 	// EnrollCodeHash is set while the emailed code has not been entered yet.
 	EnrollCodeHash string `json:"enroll_code_hash,omitempty"`
-	// EnrollStarted is set once the TOTP secret was shown; the first valid code
-	// then activates it.
-	EnrollStarted bool `json:"enroll_started,omitempty"`
+	// EnrollCandidate is set once a TOTP secret was shown and names that secret;
+	// the first valid code then activates it, and no other one.
+	EnrollCandidate string `json:"enroll_candidate,omitempty"`
+}
+
+// TOTPCandidate names a TOTP secret that waits for its first code, without
+// revealing it.
+func TOTPCandidate(secret string) string {
+	return hashToken("totp-candidate:" + secret)
 }
 
 func (s *Service) savePendingLogin(ctx context.Context, token string, p pendingLogin, ttl time.Duration) error {
@@ -795,16 +836,16 @@ func (s *Service) MFAEnroll(ctx context.Context, pendingToken, emailCode string)
 		return nil, err
 	}
 	p.EnrollCodeHash = ""
-	p.EnrollStarted = true
+	p.EnrollCandidate = TOTPCandidate(secret)
 	if err := s.savePendingLogin(ctx, pendingToken, p, mfaEnrollmentTTL); err != nil {
 		return nil, err
 	}
 	return &MFAEnrollment{Secret: secret, URL: url, RecoveryCodes: recoveryCodes}, nil
 }
 
-// passwordUpdater is implemented by *user.Service.
-type passwordUpdater interface {
-	UpdatePassword(ctx context.Context, userID, passwordHash string) error
+// passwordHashUpgrader is implemented by *user.Service.
+type passwordHashUpgrader interface {
+	UpgradePasswordHash(ctx context.Context, userID, currentHash, newHash string) error
 }
 
 // upgradePasswordHash stores a hash made at a lower cost again at the current
@@ -815,13 +856,13 @@ func (s *Service) upgradePasswordHash(ctx context.Context, u *user.User, passwor
 	if err != nil || cost >= user.PasswordHashCost {
 		return
 	}
-	store, ok := s.users.(passwordUpdater)
+	store, ok := s.users.(passwordHashUpgrader)
 	if !ok {
 		return
 	}
 	hash, err := bcrypt.GenerateFromPassword([]byte(password), user.PasswordHashCost)
 	if err == nil {
-		err = store.UpdatePassword(ctx, u.ID, string(hash))
+		err = store.UpgradePasswordHash(ctx, u.ID, u.PasswordHash, string(hash))
 	}
 	if err != nil {
 		slog.Warn("password hash not upgraded", "user_id", u.ID, "error", err)
@@ -859,8 +900,8 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 	}
 
 	var codeOK bool
-	if m.EnrollStarted {
-		codeOK = s.mfa.VerifyAndEnable(ctx, userID, totpCode) == nil
+	if m.EnrollCandidate != "" {
+		codeOK = s.mfa.VerifyAndEnable(ctx, userID, totpCode, m.EnrollCandidate) == nil
 	} else {
 		codeOK = s.mfa.Validate(ctx, userID, totpCode)
 	}
@@ -870,7 +911,11 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 	}
 	s.clearFailedAttempts(ctx, u.Email, m.IP)
 
-	return s.completeLogin(ctx, u, m.IP, m.UA, m.DeviceInfo, false)
+	return s.completeLogin(ctx, u, m.StartedAt, m.IP, m.UA, m.DeviceInfo, false)
+}
+
+func loginCeremony(pendingToken string) string {
+	return "login:" + hashToken(pendingToken)
 }
 
 // WebAuthnLoginBegin returns passkey assertion options for the second factor.
@@ -884,7 +929,7 @@ func (s *Service) WebAuthnLoginBegin(ctx context.Context, pendingToken string) (
 	if err != nil {
 		return nil, err
 	}
-	opts, err := s.webauthn.BeginLogin(ctx, uid, "", "")
+	opts, err := s.webauthn.BeginLogin(ctx, uid, "", "", loginCeremony(pendingToken))
 	if err != nil {
 		return nil, ErrInvalidCredentials
 	}
@@ -908,7 +953,7 @@ func (s *Service) WebAuthnLoginFinish(ctx context.Context, pendingToken string, 
 		return nil, ErrInvalidCredentials
 	}
 
-	if err := s.webauthn.FinishLogin(ctx, m.UID, "", "", credential); err != nil {
+	if err := s.webauthn.FinishLogin(ctx, m.UID, "", "", loginCeremony(pendingToken), credential); err != nil {
 		return nil, ErrInvalidCredentials
 	}
 
@@ -919,7 +964,7 @@ func (s *Service) WebAuthnLoginFinish(ctx context.Context, pendingToken string, 
 		return nil, ErrInvalidCredentials
 	}
 	s.clearFailedAttempts(ctx, u.Email, m.IP)
-	return s.completeLogin(ctx, u, m.IP, m.UA, m.DeviceInfo, false)
+	return s.completeLogin(ctx, u, m.StartedAt, m.IP, m.UA, m.DeviceInfo, false)
 }
 
 // WebAuthnPasswordlessBegin returns assertion options for a passwordless
@@ -960,11 +1005,12 @@ func (s *Service) WebAuthnPasswordlessFinish(ctx context.Context, ceremonyID str
 	if err != nil {
 		return nil, ErrInvalidCredentials
 	}
+	started := time.Now()
 	u, err := s.users.FindByID(ctx, uid)
 	if err != nil || !u.IsActive {
 		return nil, ErrInvalidCredentials
 	}
-	return s.completeLogin(ctx, u, ip, ua, deviceInfo, false)
+	return s.completeLogin(ctx, u, started, ip, ua, deviceInfo, false)
 }
 
 // peekPendingUID reads the userID from a pending-login record without consuming it.
@@ -983,8 +1029,17 @@ func (s *Service) peekPendingUID(ctx context.Context, pendingToken string) (stri
 }
 
 // completeLogin generates tokens and creates a session row. Called after all
-// authentication factors have been verified.
-func (s *Service) completeLogin(ctx context.Context, u *user.User, ip, ua string, deviceInfo map[string]string, skipLoginAlert bool) (*TokenPair, error) {
+// authentication factors have been verified. started is when the login began: if
+// the user was signed out everywhere since, for example by a password reset, the
+// password that was checked may be the old one and the login is refused.
+func (s *Service) completeLogin(ctx context.Context, u *user.User, started time.Time, ip, ua string, deviceInfo map[string]string, skipLoginAlert bool) (*TokenPair, error) {
+	current, err := s.users.FindByID(ctx, u.ID)
+	if err != nil {
+		return nil, err
+	}
+	if !current.IsActive || current.SignedOutSince(started) {
+		return nil, ErrInvalidCredentials
+	}
 	perms, err := s.users.GetPermissions(ctx, u.ID)
 	if err != nil {
 		slog.Error("failed to load permissions", "user_id", u.ID, "error", err)
@@ -1009,6 +1064,7 @@ func (s *Service) completeLogin(ctx context.Context, u *user.User, ip, ua string
 	if err := s.sessions.Create(ctx, u.ID, hashToken(pair.RefreshToken), ip, ua, deviceInfo, pair.SessionExpiresAt); err != nil {
 		return nil, err
 	}
+	s.rememberAddress(ctx, u.Email, ip)
 	if !skipLoginAlert && s.mailer != nil && u.NotifySecurityEmails {
 		var locStr string
 		if s.geoip != nil {
@@ -1036,7 +1092,9 @@ func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string
 	err := s.sessions.RotateSession(ctx, tokenHash,
 		func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (string, string, string, map[string]string, time.Time, error) {
 			u, err := s.users.FindByID(ctx, userID)
-			if err != nil || !u.IsActive {
+			// A session created while the user was being signed out everywhere
+			// can escape that update; its sign-in time gives it away.
+			if err != nil || !u.IsActive || u.SignedOutSince(authenticatedAt) {
 				return "", "", "", nil, time.Time{}, ErrInvalidToken
 			}
 
@@ -1090,14 +1148,52 @@ func RecentMFAKey(userID, refreshTokenHash string) string {
 	return fmt.Sprintf("mfa:recent:%s:%s", userID, refreshTokenHash)
 }
 
+const (
+	// rotationNoteTTL is how long a confirmation that was started with a refresh
+	// token may take while the session rotates away from that token.
+	rotationNoteTTL = 10 * time.Minute
+	// maxRotationsFollowed bounds the notes followed from an old refresh token.
+	maxRotationsFollowed = 32
+)
+
+func rotatedToKey(userID, refreshTokenHash string) string {
+	return fmt.Sprintf("mfa:rotated:%s:%s", userID, refreshTokenHash)
+}
+
 // moveRecentMFA hands the step-up proof over to the rotated refresh token.
 // RENAME keeps the remaining lifetime, so refreshing never extends the proof.
 // It fails when there is no proof to move, which is the usual case; on a Redis
-// error the user is simply asked to confirm again.
+// error the user is simply asked to confirm again. The note is written first:
+// MarkRecentMFA writes its proof first and then looks for the note, so in every
+// order one of the two moves the proof.
 func (s *Service) moveRecentMFA(ctx context.Context, userID, oldHash, newHash string) {
-	if s.rdb != nil {
-		_ = s.rdb.Rename(ctx, RecentMFAKey(userID, oldHash), RecentMFAKey(userID, newHash)).Err()
+	if s.rdb == nil {
+		return
 	}
+	_ = s.rdb.Set(ctx, rotatedToKey(userID, oldHash), newHash, rotationNoteTTL).Err()
+	_ = s.rdb.Rename(ctx, RecentMFAKey(userID, oldHash), RecentMFAKey(userID, newHash)).Err()
+}
+
+// MarkRecentMFA records that the session with the given refresh token was just
+// confirmed with a second factor. If the session was refreshed meanwhile, the
+// proof goes to its current token and not to the replaced one.
+func MarkRecentMFA(ctx context.Context, rdb *redis.Client, userID, refreshTokenHash string, window time.Duration) error {
+	if err := rdb.Set(ctx, RecentMFAKey(userID, refreshTokenHash), "1", window).Err(); err != nil {
+		return err
+	}
+	for range maxRotationsFollowed {
+		next, err := rdb.Get(ctx, rotatedToKey(userID, refreshTokenHash)).Result()
+		if errors.Is(err, redis.Nil) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// Fails when the refresh moved the proof already.
+		_ = rdb.Rename(ctx, RecentMFAKey(userID, refreshTokenHash), RecentMFAKey(userID, next)).Err()
+		refreshTokenHash = next
+	}
+	return nil
 }
 
 func (s *Service) ClientCredentials(ctx context.Context, clientID, secret, dpopJKT, ip string) (*ServiceTokenResponse, error) {
@@ -1188,8 +1284,10 @@ func (s *Service) IsRevoked(ctx context.Context, jti string) bool {
 // Failed logins are counted twice: per account and client address, and per
 // account over all addresses. The first counter stops an attacker without
 // locking the owner out elsewhere; the second, with a higher threshold, stops
-// guessing that is spread over many addresses.
+// guessing that is spread over many addresses. Anybody can cause the second lock,
+// so it does not apply to addresses from which the owner signed in before.
 const (
+	knownAddressTTL          = 30 * 24 * time.Hour
 	failedAttemptWindow      = time.Hour
 	accountLockoutMultiplier = 10
 	defaultMaxLoginAttempts  = 5
@@ -1203,7 +1301,11 @@ func (s *Service) checkLockout(ctx context.Context, email, ip string) error {
 		return nil
 	}
 	var longest time.Duration
-	for _, key := range []string{lockoutKey(email), addressLockoutKey(email, ip)} {
+	keys := []string{addressLockoutKey(email, ip)}
+	if !s.isKnownAddress(ctx, email, ip) {
+		keys = append(keys, lockoutKey(email))
+	}
+	for _, key := range keys {
 		if ttl, err := s.rdb.TTL(ctx, key).Result(); err == nil && ttl > longest {
 			longest = ttl
 		}
@@ -1212,6 +1314,22 @@ func (s *Service) checkLockout(ctx context.Context, email, ip string) error {
 		return &AccountLockedError{RetryAfter: longest}
 	}
 	return nil
+}
+
+// isKnownAddress reports whether a login to the account was completed from the
+// address within knownAddressTTL.
+func (s *Service) isKnownAddress(ctx context.Context, email, ip string) bool {
+	n, err := s.rdb.Exists(ctx, knownAddressKey(email, ip)).Result()
+	return err == nil && n > 0
+}
+
+func (s *Service) rememberAddress(ctx context.Context, email, ip string) {
+	if s.rdb == nil || parseIP(ip) == nil {
+		return
+	}
+	if err := s.rdb.Set(ctx, knownAddressKey(email, ip), "1", knownAddressTTL).Err(); err != nil {
+		slog.Warn("login address not remembered", "error", err)
+	}
 }
 
 func (s *Service) recordFailedAttempt(ctx context.Context, email, ip string) {
@@ -1284,6 +1402,17 @@ func (s *Service) sendLockoutAlert(ctx context.Context, email, ip, details strin
 	_ = s.mailer.SendSecurityAlert(ctx, email, "account_lockout", ip, location, details)
 }
 
+// forgetFailures takes the failures of one address (KEYS[1]) off the account
+// counter (KEYS[2]). It is one step, because the account counter may expire at any
+// moment: decrementing it afterwards would create a negative one without expiry.
+var forgetFailures = redis.NewScript(`
+local own = tonumber(redis.call("GETDEL", KEYS[1]) or "0")
+if own > 0 and redis.call("EXISTS", KEYS[2]) == 1 and redis.call("DECRBY", KEYS[2], own) <= 0 then
+	redis.call("DEL", KEYS[2])
+end
+return own
+`)
+
 // clearFailedAttempts forgets the failures made from ip after a complete login.
 // Failures from other addresses stay: the owner signing in must not give
 // someone else a fresh set of guesses.
@@ -1291,16 +1420,8 @@ func (s *Service) clearFailedAttempts(ctx context.Context, email, ip string) {
 	if s.rdb == nil {
 		return
 	}
-	own, err := s.rdb.GetDel(ctx, addressFailKey(email, ip)).Int64()
-	if err != nil || own <= 0 {
-		return
-	}
-	// An expired account counter must not come back as a negative number.
-	if exists, err := s.rdb.Exists(ctx, failKey(email)).Result(); err != nil || exists == 0 {
-		return
-	}
-	if left, err := s.rdb.DecrBy(ctx, failKey(email), own).Result(); err == nil && left <= 0 {
-		s.rdb.Del(ctx, failKey(email))
+	if err := forgetFailures.Run(ctx, s.rdb, []string{addressFailKey(email, ip), failKey(email)}).Err(); err != nil {
+		slog.Warn("failed login attempts not cleared", "error", err)
 	}
 }
 
@@ -1374,6 +1495,10 @@ func addressLockoutKey(email, ip string) string {
 
 func addressFailKey(email, ip string) string {
 	return failKey(email) + ":" + lockoutAddress(ip)
+}
+
+func knownAddressKey(email, ip string) string {
+	return fmt.Sprintf("login:known:%x:%s", sha256.Sum256([]byte(user.NormalizeEmail(email))), lockoutAddress(ip))
 }
 
 func failAddressesKey(email string) string {
@@ -1491,6 +1616,10 @@ func (s *Service) evaluateAccess(ctx context.Context, claims *Claims, ip string,
 				return ErrInvalidToken
 			}
 			if !sa.IsActive {
+				return ErrInvalidToken
+			}
+			// Tokens issued before the account had to use DPoP are not bound.
+			if sa.DPoPRequired && (claims.Confirmation == nil || claims.Confirmation.JKT == "") {
 				return ErrInvalidToken
 			}
 			// Compare scopes

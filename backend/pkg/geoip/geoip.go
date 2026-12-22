@@ -85,6 +85,13 @@ func newServiceWithReader(r mmdbReader) *Service {
 	return &Service{db: r}
 }
 
+// Available reports whether a database is loaded.
+func (s *Service) Available() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.db != nil
+}
+
 // Close releases database resources.
 func (s *Service) Close() error {
 	s.mu.Lock()

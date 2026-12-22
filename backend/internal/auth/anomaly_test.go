@@ -287,10 +287,14 @@ func TestLogin_RiskBasedAuthBlock(t *testing.T) {
 }
 
 type testAnomalyMFAChecker struct {
-	enabled bool
+	enabled    bool
+	enabledErr error
+	verified   []string // candidates that were activated
 }
 
-func (c *testAnomalyMFAChecker) IsEnabled(_ context.Context, _ string) bool   { return c.enabled }
+func (c *testAnomalyMFAChecker) IsEnabled(_ context.Context, _ string) (bool, error) {
+	return c.enabled, c.enabledErr
+}
 func (c *testAnomalyMFAChecker) Validate(_ context.Context, _, _ string) bool { return true }
 func (c *testAnomalyMFAChecker) ValidateStepUp(_ context.Context, _, _ string) bool {
 	return true
@@ -298,7 +302,10 @@ func (c *testAnomalyMFAChecker) ValidateStepUp(_ context.Context, _, _ string) b
 func (c *testAnomalyMFAChecker) Setup(_ context.Context, _, _, _ string) (string, string, []string, error) {
 	return "url", "secret", []string{"code1"}, nil
 }
-func (c *testAnomalyMFAChecker) VerifyAndEnable(_ context.Context, _, _ string) error { return nil }
+func (c *testAnomalyMFAChecker) VerifyAndEnable(_ context.Context, _, _, candidate string) error {
+	c.verified = append(c.verified, candidate)
+	return nil
+}
 
 func TestLogin_RiskBasedAuthAdaptiveMFA(t *testing.T) {
 	mr, err := miniredis.Run()

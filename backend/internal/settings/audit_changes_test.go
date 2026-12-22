@@ -2,6 +2,7 @@ package settings
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -37,5 +38,20 @@ func TestUpdate_AuditsOldAndNewValuesWithoutWebhookSecrets(t *testing.T) {
 	}
 	if !reflect.DeepEqual(sink.metadata["changes"], want) {
 		t.Errorf("changes=%v, want %v (unchanged settings are left out)", sink.metadata["changes"], want)
+	}
+}
+
+// The record of a failed update must not claim changes that were never stored.
+func TestUpdate_DoesNotAuditValuesThatWereNotStored(t *testing.T) {
+	store := &mockSettingsStore{allResult: map[string]string{"max_login_attempts": "5"}, setErr: errors.New("connection lost")}
+	sink := &auditSink{}
+	rr := httptest.NewRecorder()
+	middleware.AuditLog(sink)(http.HandlerFunc(NewHandler(store, nil).Update)).ServeHTTP(rr,
+		httptest.NewRequest(http.MethodPatch, "/api/v1/admin/settings", strings.NewReader(`{"max_login_attempts":"10"}`)))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d", rr.Code)
+	}
+	if changes := sink.metadata["changes"]; changes != nil {
+		t.Errorf("changes=%v although nothing was stored", changes)
 	}
 }

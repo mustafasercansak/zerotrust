@@ -372,13 +372,9 @@ export const api = {
     request<{ name: string; allowed_scopes: string[] }>(`/oauth2/clients/${encodeURIComponent(clientId)}`),
 
   submitConsent: (payload: {
+    request_id: string;
     client_id: string;
-    redirect_uri: string;
     scopes: string[];
-    code_challenge?: string;
-    code_challenge_method?: string;
-    nonce?: string;
-    state?: string;
     approved: boolean;
   }) =>
     request<{ redirect_url: string }>("/api/v1/oauth2/consent", {

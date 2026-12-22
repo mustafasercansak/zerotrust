@@ -127,6 +127,10 @@ func TestRepositoryConsumeAndResetSuccessRevokesSessions(t *testing.T) {
 		t.Fatal("password hash was not updated to the new password")
 	}
 
+	if after, err := userRepo.FindByID(ctx, u.ID); err != nil || !after.SignedOutSince(u.CreatedAt) {
+		t.Fatalf("the reset did not record the sign-out: %+v err=%v", after, err)
+	}
+
 	var revoked int
 	err = pool.QueryRow(ctx, `SELECT COUNT(*) FROM sessions WHERE user_id = $1::uuid AND is_revoked = true`, u.ID).Scan(&revoked)
 	if err != nil {

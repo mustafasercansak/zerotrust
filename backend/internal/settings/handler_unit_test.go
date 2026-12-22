@@ -199,18 +199,18 @@ func TestHandlerUpdate(t *testing.T) {
 	})
 }
 
-type mockCacheInvalidator struct {
-	invalidatedKeys []string
+type mockWriteObserver struct {
+	written []string
 }
 
-func (m *mockCacheInvalidator) Invalidate(key string) {
-	m.invalidatedKeys = append(m.invalidatedKeys, key)
+func (m *mockWriteObserver) Written(key, value string) {
+	m.written = append(m.written, key+"="+value)
 }
 
-func TestHandlerUpdate_CacheInvalidation(t *testing.T) {
+func TestHandlerUpdate_TellsTheCache(t *testing.T) {
 	store := &mockSettingsStore{}
-	invalidator := &mockCacheInvalidator{}
-	h := NewHandler(store, invalidator)
+	observer := &mockWriteObserver{}
+	h := NewHandler(store, observer)
 
 	body := `{"password_complexity":"strong","global_mfa_required":"true"}`
 	req := httptest.NewRequest("PATCH", "/api/v1/admin/settings", bytes.NewBufferString(body))
@@ -221,14 +221,14 @@ func TestHandlerUpdate_CacheInvalidation(t *testing.T) {
 		t.Fatalf("status=%d want=%d", rr.Code, http.StatusNoContent)
 	}
 
-	sort.Strings(invalidator.invalidatedKeys)
-	want := []string{"global_mfa_required", "password_complexity"}
-	if len(invalidator.invalidatedKeys) != len(want) {
-		t.Fatalf("invalidated keys=%v want=%v", invalidator.invalidatedKeys, want)
+	sort.Strings(observer.written)
+	want := []string{"global_mfa_required=true", "password_complexity=strong"}
+	if len(observer.written) != len(want) {
+		t.Fatalf("written=%v want=%v", observer.written, want)
 	}
 	for i := range want {
-		if invalidator.invalidatedKeys[i] != want[i] {
-			t.Fatalf("invalidated key=%q want=%q", invalidator.invalidatedKeys[i], want[i])
+		if observer.written[i] != want[i] {
+			t.Fatalf("written=%q want=%q", observer.written[i], want[i])
 		}
 	}
 }

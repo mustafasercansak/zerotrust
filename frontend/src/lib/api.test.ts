@@ -477,10 +477,9 @@ describe("api helper library", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const res = await api.submitConsent({
+      request_id: "request-1",
       client_id: "cid",
-      redirect_uri: "https://app.example.com/cb",
       scopes: ["openid", "profile"],
-      state: "abc",
       approved: true,
     });
     expect(res.redirect_url).toContain("code=x");
@@ -495,8 +494,8 @@ describe("api helper library", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const res = await api.submitConsent({
+      request_id: "request-1",
       client_id: "cid",
-      redirect_uri: "https://app.example.com/cb",
       scopes: [],
       approved: false,
     });

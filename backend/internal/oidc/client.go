@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -67,14 +68,17 @@ func (r *ClientRepository) AuthenticateClient(ctx context.Context, clientID, cli
 	return c, nil
 }
 
-// ValidateRedirectURI checks if the requested redirect URI matches any registered ones
+// IsPublic reports whether the client has no secret and therefore must prove
+// itself with PKCE.
+func (c *Client) IsPublic() bool {
+	return c.ClientSecretHash == ""
+}
+
+// ValidateRedirectURI checks that the requested redirect URI is a registered one
+// and may receive a code. Clients registered before the second rule existed can
+// still have addresses that break it.
 func (c *Client) ValidateRedirectURI(uri string) bool {
-	for _, u := range c.RedirectURIs {
-		if u == uri {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(c.RedirectURIs, uri) && validRedirectURI(uri)
 }
 
 // ValidateScope checks if requested scopes are allowed for this client
@@ -89,6 +93,23 @@ func (c *Client) ValidateScope(scopes []string) bool {
 		}
 	}
 	return true
+}
+
+// FindByID returns the client with the given row id.
+func (r *ClientRepository) FindByID(ctx context.Context, id string) (*Client, error) {
+	var c Client
+	err := r.db.QueryRow(ctx, `
+		SELECT id, client_id, client_secret_hash, name, redirect_uris, allowed_scopes, created_at, updated_at
+		FROM oauth2_clients
+		WHERE id = $1
+	`, id).Scan(&c.ID, &c.ClientID, &c.ClientSecretHash, &c.Name, &c.RedirectURIs, &c.AllowedScopes, &c.CreatedAt, &c.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrClientNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
 }
 
 // List returns all registered OAuth2 clients

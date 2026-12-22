@@ -53,8 +53,9 @@ func (r *Repository) UpsertPending(ctx context.Context, userID, pendingEnc strin
 }
 
 // Enable promotes the pending secret to the active secret and sets enabled_at.
-// Returns ErrNotFound if there is no pending secret to promote.
-func (r *Repository) Enable(ctx context.Context, userID string) error {
+// pendingEnc is the candidate whose code was checked: when another setup replaced
+// it in the meantime nothing is enabled and ErrNotFound is returned.
+func (r *Repository) Enable(ctx context.Context, userID, pendingEnc string) error {
 	tag, err := r.db.Exec(ctx, `
 		UPDATE user_mfa
 		SET totp_secret_enc  = totp_pending_enc,
@@ -62,8 +63,8 @@ func (r *Repository) Enable(ctx context.Context, userID string) error {
 		    recovery_codes   = pending_recovery_codes,
 		    pending_recovery_codes = NULL,
 		    enabled_at       = NOW()
-		WHERE user_id = $1 AND totp_pending_enc IS NOT NULL
-	`, userID)
+		WHERE user_id = $1 AND totp_pending_enc = $2
+	`, userID, pendingEnc)
 	if err != nil {
 		return err
 	}
@@ -129,13 +130,13 @@ func (r *Repository) Delete(ctx context.Context, userID string) error {
 	return err
 }
 
-// IsEnabled returns true if the user has completed MFA setup.
-func (r *Repository) IsEnabled(ctx context.Context, userID string) bool {
-	rec, err := r.find(ctx, userID)
-	return err == nil && rec.EnabledAt != nil
+// IsEnabled reports whether the user has completed MFA setup. An error means the
+// answer is unknown; callers must not take it for "no".
+func (r *Repository) IsEnabled(ctx context.Context, userID string) (bool, error) {
+	return r.IsEnabledForUser(ctx, userID)
 }
 
-// IsEnabledForUser is like IsEnabled but surfaces unexpected DB errors.
+// IsEnabledForUser is IsEnabled for callers that may hold a nil repository.
 // ErrNotFound (no MFA row) is treated as disabled, not an error.
 func (r *Repository) IsEnabledForUser(ctx context.Context, userID string) (bool, error) {
 	if r == nil {

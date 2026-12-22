@@ -273,9 +273,7 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
 	}
-	if before, err := h.svc.Get(r.Context(), id); err == nil {
-		middleware.SetAuditChange(r.Context(), "is_active", before.IsActive, req.IsActive)
-	}
+	before, beforeErr := h.svc.Get(r.Context(), id)
 	if err := h.svc.SetActive(r.Context(), id, req.IsActive); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found")
@@ -283,6 +281,9 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		writeError(w, http.StatusInternalServerError, "internal_error")
 		return
+	}
+	if beforeErr == nil {
+		middleware.SetAuditChange(r.Context(), "is_active", before.IsActive, req.IsActive)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }

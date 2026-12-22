@@ -243,7 +243,23 @@ make up-prod
 
 The production compose adds nginx as a reverse proxy with TLS termination. The backend and frontend containers are on an internal bridge network (`192.168.200.0/28`) and are not directly reachable from the host. nginx sends `/api/`, `/.well-known/`, `/health` and the OIDC endpoints under `/oauth2/` to the backend; everything else, including the `/oauth2/consent` page, goes to the frontend container on port 80.
 
-Set `PUBLIC_ORIGIN` (for example `https://auth.example.com`) and `SMTP_HOST` in `infra/.env` first: the production compose turns `DEV_MODE` off, and the backend then refuses to start without a mail server.
+Set `PUBLIC_ORIGIN` (for example `https://auth.example.com`) and `SMTP_HOST` in `infra/.env` first: the production compose turns `DEV_MODE` off, and the backend then refuses to start without a mail server. Without `PUBLIC_ORIGIN` compose stops before it starts anything.
+
+### Upgrading an Existing Installation
+
+Check these points before the first start of a version that contains migrations 000036 to 000038:
+
+- **Profile pictures.** They used to live inside the backend container and now live in the `avatar_data` volume. Nothing moves them. Copy them out while the old container still exists, and back in after the upgrade:
+  ```bash
+  docker cp zerotrust_backend:/app/uploads ./uploads-backup      # before the upgrade
+  docker cp ./uploads-backup/. zerotrust_backend:/app/uploads    # after it
+  docker exec -u 0 zerotrust_backend chown -R "$(docker exec zerotrust_backend id -u)" /app/uploads
+  ```
+- **Sign-in time of open sessions.** Migration 000036 cannot know when the user of an existing session signed in and uses the last token refresh, which is later than the real sign-in. OIDC clients therefore receive an `auth_time` that is too recent, and `max_age` asks for a new sign-in too late. This ends for each session when it expires, at the latest `session_absolute_timeout_seconds` (default 8 hours) after its sign-in. If clients depend on the exact time, sign all users out during the upgrade.
+- **Country list.** If `country_allowlist` is set, make sure the GeoIP database is present. Public addresses without a known country used to pass and are now refused, administrators included.
+- **OIDC redirect addresses.** Clients with a plain `http` address outside `localhost` receive no codes any more; register an `https` address for them.
+- **DPoP clients.** Proofs must carry the public origin in `htu`. Set `DPOP_EXPECTED_ORIGIN` if they use another address than `PUBLIC_ORIGIN`.
+- **`PUBLIC_ORIGIN`** is required in `infra/.env`.
 
 ### Key Production Differences
 

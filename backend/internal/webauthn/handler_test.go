@@ -13,6 +13,7 @@ import (
 
 	"github.com/alicebob/miniredis/v2"
 	"github.com/go-chi/chi/v5"
+	"github.com/golang-jwt/jwt/v5"
 	"github.com/redis/go-redis/v9"
 	"github.com/zerotrust/backend/internal/auth"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
@@ -32,6 +33,7 @@ type fakeService struct {
 	renamedID   string
 	renamedName string
 	loginBody   []byte
+	ceremony    string
 }
 
 func (f *fakeService) BeginRegistration(_ context.Context, _, _, _ string) (json.RawMessage, error) {
@@ -55,10 +57,12 @@ func (f *fakeService) RenameCredential(_ context.Context, id, _, name string) er
 	return f.renameErr
 }
 
-func (f *fakeService) BeginLogin(_ context.Context, _, _, _ string) (json.RawMessage, error) {
+func (f *fakeService) BeginLogin(_ context.Context, _, _, _, ceremony string) (json.RawMessage, error) {
+	f.ceremony = ceremony
 	return f.beginOpts, f.beginErr
 }
-func (f *fakeService) FinishLogin(_ context.Context, _, _, _ string, body []byte) error {
+func (f *fakeService) FinishLogin(_ context.Context, _, _, _, ceremony string, body []byte) error {
+	f.ceremony = ceremony
 	f.loginBody = body
 	return f.finishErr
 }
@@ -455,5 +459,23 @@ func TestStepUp_RequiresAuthAndStore(t *testing.T) {
 	h.StepUpFinish(rr, authedReq(http.MethodPost, "{}"))
 	if rr.Code != http.StatusServiceUnavailable {
 		t.Errorf("finish without a store: status=%d want 503", rr.Code)
+	}
+}
+
+// The tokens may be renewed between the two calls; another sign-in of the same
+// user is another ceremony.
+func TestStepUpCeremony_BelongsToTheSession(t *testing.T) {
+	ceremony := func(signedIn int64, jti string) string {
+		svc := &fakeService{}
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		claims := &auth.Claims{UserID: "u1", AuthTime: signedIn, RegisteredClaims: jwt.RegisteredClaims{ID: jti}}
+		NewHandler(svc).StepUpBegin(httptest.NewRecorder(), req.WithContext(context.WithValue(req.Context(), authmw.ClaimsKey, claims)))
+		return svc.ceremony
+	}
+	if a, b := ceremony(1000, "a"), ceremony(1000, "b"); a != b || !strings.HasPrefix(a, "step-up:") {
+		t.Errorf("same session: %q and %q", a, b)
+	}
+	if a, b := ceremony(1000, "a"), ceremony(2000, "a"); a == b {
+		t.Errorf("two sessions share the ceremony %q", a)
 	}
 }

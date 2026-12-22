@@ -25,6 +25,7 @@ type mockMFAService struct {
 	verifyErr       error
 	disableErr      error
 	enabled         bool
+	enabledErr      error
 	validateOK      bool
 	regenerateCodes []string
 	regenerateErr   error
@@ -37,7 +38,7 @@ func (m *mockMFAService) Setup(context.Context, string, string, string) (string,
 	return m.setupOTP, m.setupSecret, m.setupCodes, nil
 }
 
-func (m *mockMFAService) VerifyAndEnable(context.Context, string, string) error {
+func (m *mockMFAService) VerifyAndEnable(context.Context, string, string, string) error {
 	return m.verifyErr
 }
 
@@ -45,8 +46,8 @@ func (m *mockMFAService) Disable(context.Context, string, string) error {
 	return m.disableErr
 }
 
-func (m *mockMFAService) IsEnabled(context.Context, string) bool {
-	return m.enabled
+func (m *mockMFAService) IsEnabled(context.Context, string) (bool, error) {
+	return m.enabled, m.enabledErr
 }
 
 func (m *mockMFAService) Validate(context.Context, string, string) bool {
@@ -238,6 +239,15 @@ func TestMFAHandlerDisable_AllPaths(t *testing.T) {
 			t.Fatalf("status=%d want=%d", rr.Code, http.StatusOK)
 		}
 	})
+}
+
+func TestMFAHandlerStatus_UnknownStateIsAnError(t *testing.T) {
+	h := NewHandler(&mockMFAService{enabledErr: errors.New("database down")}, nil, 0)
+	rr := httptest.NewRecorder()
+	h.Status(rr, withMFAClaims(httptest.NewRequest(http.MethodGet, "/api/v1/mfa/status", nil)))
+	if rr.Code != http.StatusInternalServerError {
+		t.Fatalf("status=%d want=%d", rr.Code, http.StatusInternalServerError)
+	}
 }
 
 func TestMFAHandlerStatus_Unauthorized(t *testing.T) {

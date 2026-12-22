@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,24 +15,30 @@ import (
 
 type fakeWebAuthnVerifier struct {
 	hasCreds      bool
+	hasCredsErr   error
 	beginOpts     json.RawMessage
 	beginErr      error
 	finishErr     error
 	beginCalls    int
 	finishCalls   int
+	ceremonies    []string
 	discoOpts     json.RawMessage
 	discoBeginErr error
 	discoUserID   string
 	discoErr      error
 }
 
-func (f *fakeWebAuthnVerifier) HasCredentials(_ context.Context, _ string) bool { return f.hasCreds }
-func (f *fakeWebAuthnVerifier) BeginLogin(_ context.Context, _, _, _ string) (json.RawMessage, error) {
+func (f *fakeWebAuthnVerifier) HasCredentials(_ context.Context, _ string) (bool, error) {
+	return f.hasCreds, f.hasCredsErr
+}
+func (f *fakeWebAuthnVerifier) BeginLogin(_ context.Context, _, _, _, ceremony string) (json.RawMessage, error) {
 	f.beginCalls++
+	f.ceremonies = append(f.ceremonies, ceremony)
 	return f.beginOpts, f.beginErr
 }
-func (f *fakeWebAuthnVerifier) FinishLogin(_ context.Context, _, _, _ string, _ []byte) error {
+func (f *fakeWebAuthnVerifier) FinishLogin(_ context.Context, _, _, _, ceremony string, _ []byte) error {
 	f.finishCalls++
+	f.ceremonies = append(f.ceremonies, ceremony)
 	return f.finishErr
 }
 func (f *fakeWebAuthnVerifier) BeginDiscoverableLogin(_ context.Context) (json.RawMessage, error) {
@@ -149,6 +156,9 @@ func TestWebAuthnLoginFinish_Success(t *testing.T) {
 	}
 	if verifier.finishCalls != 1 {
 		t.Fatalf("expected FinishLogin called once, got %d", verifier.finishCalls)
+	}
+	if c := verifier.ceremonies; len(c) == 0 || !strings.HasPrefix(c[0], "login:") || c[0] != c[len(c)-1] {
+		t.Errorf("ceremonies=%v want the same login ceremony in every call", c)
 	}
 	// The pending token is consumed on success.
 	if err := rdb.Get(ctx, key).Err(); err == nil {

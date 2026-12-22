@@ -211,18 +211,14 @@ func TestConsent_ServerErrorJSON(t *testing.T) {
 		// svc is nil — CreateAuthCodeSession will never be reached because
 		// clientRepo.FindByClientID will succeed but ValidateScope will fail.
 		clientRepo: &scopeFailClientRepo{},
+		requests:   newRequestStore(t),
 	}
 
 	tokenPair, _ := auth.GenerateTokenPair(ks, "user-1", "u@example.com", "en", nil, nil, time.Hour)
 	cookie := &http.Cookie{Name: "access_token", Value: tokenPair.AccessToken}
 
 	// Request a scope that the stub will reject.
-	body, _ := json.Marshal(ConsentRequest{
-		ClientID:    "client-1",
-		RedirectURI: "http://localhost/cb",
-		Scopes:      []string{"bad\"scope"},
-		Approved:    true,
-	})
+	body := consentBody(t, h, AuthRequest{UserID: "user-1", ClientID: "client-1", RedirectURI: "http://localhost/cb", Scopes: []string{"bad\"scope"}}, true)
 	req, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(body))
 	req.AddCookie(cookie)
 	rr := httptest.NewRecorder()
@@ -246,16 +242,13 @@ func TestConsent_DenialOpenRedirect(t *testing.T) {
 
 	h := &Handler{
 		ks:         ks,
-		clientRepo: &stubClientRepo{redirectURIs: []string{"http://registered.example.com/cb"}},
+		clientRepo: &stubClientRepo{redirectURIs: []string{"https://registered.example.com/cb"}},
+		requests:   newRequestStore(t),
 	}
 
 	// Denial with an unregistered redirect URI must be rejected.
 	t.Run("unregistered_uri_rejected", func(t *testing.T) {
-		body, _ := json.Marshal(ConsentRequest{
-			ClientID:    "client-1",
-			RedirectURI: "https://evil.com/steal",
-			Approved:    false,
-		})
+		body := consentBody(t, h, AuthRequest{UserID: "user-1", ClientID: "client-1", RedirectURI: "https://evil.com/steal"}, false)
 		req, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(body))
 		req.AddCookie(cookie)
 		rr := httptest.NewRecorder()
@@ -267,12 +260,7 @@ func TestConsent_DenialOpenRedirect(t *testing.T) {
 
 	// Denial with a registered redirect URI must succeed and include the error param.
 	t.Run("registered_uri_returns_access_denied", func(t *testing.T) {
-		body, _ := json.Marshal(ConsentRequest{
-			ClientID:    "client-1",
-			RedirectURI: "http://registered.example.com/cb",
-			State:       "mystate",
-			Approved:    false,
-		})
+		body := consentBody(t, h, AuthRequest{UserID: "user-1", ClientID: "client-1", RedirectURI: "https://registered.example.com/cb", State: "mystate"}, false)
 		req, _ := http.NewRequest("POST", "/oauth2/consent", bytes.NewBuffer(body))
 		req.AddCookie(cookie)
 		rr := httptest.NewRecorder()
