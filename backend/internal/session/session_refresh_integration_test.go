@@ -399,13 +399,18 @@ func TestRevokeOtherSessionsKeepsCurrentSessionOnly(t *testing.T) {
 	current := hashRefreshToken("current-refresh-token")
 	other1 := hashRefreshToken("other-refresh-token-1")
 	other2 := hashRefreshToken("other-refresh-token-2")
+	var currentLogin string
 	for i, hash := range []string{current, other1, other2} {
-		if err := repo.Create(context.Background(), testLogin(u.ID, hash, fmt.Sprintf("127.0.0.%d", i+1), "ua", nil, time.Now().Add(time.Hour))); err != nil {
+		login := testLogin(u.ID, hash, fmt.Sprintf("127.0.0.%d", i+1), "ua", nil, time.Now().Add(time.Hour))
+		if err := repo.Create(context.Background(), login); err != nil {
 			t.Fatalf("create session %d: %v", i, err)
+		}
+		if hash == current {
+			currentLogin = login.LoginID
 		}
 	}
 
-	if err := repo.RevokeOtherSessions(context.Background(), u.ID, current); err != nil {
+	if err := repo.RevokeOtherSessions(context.Background(), u.ID, currentLogin); err != nil {
 		t.Fatalf("revoke other sessions: %v", err)
 	}
 	hashes := activeSessionHashes(t, db, u.ID)

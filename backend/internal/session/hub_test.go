@@ -46,9 +46,9 @@ func TestEventHubBroadcastHelpers(t *testing.T) {
 		want Event
 	}{
 		{name: "change", send: func() { hub.Broadcast("u1") }, want: Event{Kind: "change"}},
-		{name: "revoked", send: func() { hub.BroadcastRevoked("u1", "h1") }, want: Event{Kind: "revoked", SessionHash: "h1"}},
+		{name: "revoked", send: func() { hub.BroadcastRevoked("u1", "login1") }, want: Event{Kind: "revoked", LoginID: "login1"}},
 		{name: "revoked all", send: func() { hub.BroadcastRevokedAll("u1") }, want: Event{Kind: "revoked_all"}},
-		{name: "revoked others", send: func() { hub.BroadcastRevokedOthers("u1", "keep") }, want: Event{Kind: "revoked_others", SessionHash: "keep"}},
+		{name: "revoked others", send: func() { hub.BroadcastRevokedOthers("u1", "keep") }, want: Event{Kind: "revoked_others", LoginID: "keep"}},
 	}
 
 	for _, tt := range tests {

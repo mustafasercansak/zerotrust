@@ -84,22 +84,23 @@ func TestSessionRepository_CreateAndListForUser(t *testing.T) {
 	expiry := time.Now().Add(time.Hour)
 	h1, h2 := hashTok("tok-1"), hashTok("tok-2")
 
-	if err := repo.Create(ctx, testLogin(userID, h1, "1.2.3.4:1234", "Mozilla/5.0", nil, expiry)); err != nil {
+	current := testLogin(userID, h1, "1.2.3.4:1234", "Mozilla/5.0", nil, expiry)
+	if err := repo.Create(ctx, current); err != nil {
 		t.Fatalf("Create 1: %v", err)
 	}
 	if err := repo.Create(ctx, testLogin(userID, h2, "5.6.7.8:5678", "curl/8.0", nil, expiry)); err != nil {
 		t.Fatalf("Create 2: %v", err)
 	}
 
-	sessions, err := repo.ListForUser(ctx, userID, h1)
+	sessions, err := repo.ListForUser(ctx, userID, current.LoginID)
 	if err != nil {
 		t.Fatalf("ListForUser: %v", err)
 	}
 	if len(sessions) != 2 {
 		t.Fatalf("sessions=%d want=2", len(sessions))
 	}
-	if !sessions[0].IsCurrent {
-		t.Fatal("first result should be current session")
+	if !sessions[0].IsCurrent || sessions[1].IsCurrent {
+		t.Fatal("only the first result should be the current session")
 	}
 
 	// Verify geocoding

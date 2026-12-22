@@ -19,7 +19,7 @@ import (
 // SessionManager is the subset of session.Repository that admin endpoints need.
 // *session.Repository satisfies this interface directly.
 type SessionManager interface {
-	ListForUser(ctx context.Context, userID, currentHash string) ([]session.SessionInfo, error)
+	ListForUser(ctx context.Context, userID, currentLoginID string) ([]session.SessionInfo, error)
 	RevokeAllForUser(ctx context.Context, userID string) error
 	RevokeByID(ctx context.Context, id, userID string) error
 }

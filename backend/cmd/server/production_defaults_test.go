@@ -179,7 +179,7 @@ func addOldReader(t *testing.T, key string) {
 // access control list: "chmod 640" would open its old entries again.
 func TestDeployment_KeyAccessWithoutSetfacl(t *testing.T) {
 	path := t.TempDir()
-	for _, tool := range []string{"bash", "setfacl", "getfacl", "chgrp", "chmod", "cut", "dirname", "grep", "ls"} {
+	for _, tool := range []string{"bash", "setfacl", "getfacl", "chgrp", "chmod", "dirname", "ls"} {
 		found, err := exec.LookPath(tool)
 		if err != nil || runtime.GOOS != "linux" {
 			t.Skipf("needs %s on Linux", tool)
@@ -193,15 +193,35 @@ func TestDeployment_KeyAccessWithoutSetfacl(t *testing.T) {
 	if out, err := exec.Command("ls", "--version").Output(); err != nil || !strings.Contains(string(out), "GNU coreutils") {
 		t.Skip("needs the ls of GNU coreutils")
 	}
+	const (
+		closed    = "user::rw-\ngroup::---\nother::---"
+		plainLine = "echo '-rw------- 1 1000 1000 3 Dec 22 12:00 jwt_primary.pem'"
+	)
 	for name, tc := range map[string]struct {
 		oldReader bool
+		ls        string // replaces the listing of the file when set
 		wantMode  os.FileMode
 		wantACL   string
 	}{
-		"plain file":              {false, 0o640, "user::rw-\ngroup::r--\nother::---"},
-		"old access control list": {true, 0o600, "user::rw-\nuser:12345:r--\t#effective:---\ngroup::---\nmask::---\nother::---"},
+		"plain file":              {false, "", 0o640, "user::rw-\ngroup::r--\nother::---"},
+		"plain file with SELinux": {false, "echo '-rw-------. 1 1000 1000 3 Dec 22 12:00 jwt_primary.pem'", 0o640, "user::rw-\ngroup::r--\nother::---"},
+		"old access control list": {true, "", 0o600, "user::rw-\nuser:12345:r--\t#effective:---\ngroup::---\nmask::---\nother::---"},
+		"listing fails":           {false, "exit 2", 0o600, closed},
+		"listing fails halfway":   {false, plainLine + "; exit 1", 0o600, closed},
+		"listing is empty":        {false, "exit 0", 0o600, closed},
+		"listing is unclear":      {false, "echo '-rw-------? 1 1000 1000 3 Dec 22 12:00 jwt_primary.pem'", 0o600, closed},
 	} {
 		t.Run(name, func(t *testing.T) {
+			path := path
+			if tc.ls != "" {
+				bash, _ := exec.LookPath("bash")
+				fake := t.TempDir()
+				script := "#!" + bash + "\nif [ \"$1\" = --version ]; then echo 'ls (GNU coreutils) 9.4'; exit; fi\n" + tc.ls + "\n"
+				if err := os.WriteFile(filepath.Join(fake, "ls"), []byte(script), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				path = fake + ":" + path
+			}
 			key := filepath.Join(t.TempDir(), "jwt_primary.pem")
 			if err := os.WriteFile(key, []byte("key"), 0o644); err != nil {
 				t.Fatal(err)
@@ -216,7 +236,7 @@ func TestDeployment_KeyAccessWithoutSetfacl(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%v: %s", err, out)
 			}
-			if warned := strings.Contains(string(out), "WARNING"); warned != tc.oldReader {
+			if warned := strings.Contains(string(out), "WARNING"); warned != (tc.wantMode == 0o600) {
 				t.Errorf("output: %s", out)
 			}
 			if info, err := os.Stat(key); err != nil || info.Mode().Perm() != tc.wantMode {

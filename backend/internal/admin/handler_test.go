@@ -26,7 +26,7 @@ type mockSessionManager struct {
 	revokeIDErr     bool
 }
 
-func (m *mockSessionManager) ListForUser(ctx context.Context, userID, currentHash string) ([]session.SessionInfo, error) {
+func (m *mockSessionManager) ListForUser(ctx context.Context, userID, currentLoginID string) ([]session.SessionInfo, error) {
 	if m.listErr {
 		return nil, errors.New("mock list error")
 	}

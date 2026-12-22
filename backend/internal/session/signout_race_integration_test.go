@@ -1,16 +1,20 @@
 package session_test
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/pquerna/otp/totp"
@@ -433,9 +437,9 @@ func TestRotateSession_SignOutDuringTheRotation(t *testing.T) {
 // sessions. The login has locked the session of its device and waits for the
 // current one; the other change reaches the sessions in the opposite order.
 func TestCreate_DoesNotBlockWithOtherChangesOfSeveralSessions(t *testing.T) {
-	for name, change := range map[string]func(e *raceEnv, currentHash string) error{
-		"sign out the others": func(e *raceEnv, currentHash string) error {
-			return e.sessions.RevokeOtherSessions(e.ctx, e.user.ID, currentHash)
+	for name, change := range map[string]func(e *raceEnv, currentLogin string) error{
+		"sign out the others": func(e *raceEnv, currentLogin string) error {
+			return e.sessions.RevokeOtherSessions(e.ctx, e.user.ID, currentLogin)
 		},
 		"end abandoned logins": func(e *raceEnv, _ string) error {
 			_, err := e.sessions.RevokeStaleInitialSessions(e.ctx)
@@ -477,7 +481,7 @@ func TestCreate_DoesNotBlockWithOtherChangesOfSeveralSessions(t *testing.T) {
 			next.MaxSessions = 1
 			go func() { created <- e.sessions.Create(e.ctx, next) }()
 			testdb.WaitForLocks(t, e.db, 1)
-			go func() { changed <- change(e, current.TokenHash) }()
+			go func() { changed <- change(e, current.LoginID) }()
 			// The other change now waits as well, or it did not have to.
 			for deadline := time.Now().Add(10 * time.Second); len(changed) == 0 && testdb.Waiting(t, e.db) < 2; time.Sleep(5 * time.Millisecond) {
 				if time.Now().After(deadline) {
@@ -497,33 +501,232 @@ func TestCreate_DoesNotBlockWithOtherChangesOfSeveralSessions(t *testing.T) {
 	}
 }
 
-// "Sign out the others" waits for a refresh of the session that asks for it and
-// must still recognise that session under its new hash.
-func TestRevokeOtherSessions_KeepsASessionThatWasJustRefreshed(t *testing.T) {
-	e := newRaceEnv(t, false)
-	oldHash, newHash, otherHash := hashRefreshToken(uuid.NewString()), hashRefreshToken(uuid.NewString()), hashRefreshToken(uuid.NewString())
-	for hash, userAgent := range map[string]string{oldHash: "ua", otherHash: "another"} {
-		if err := e.sessions.Create(e.ctx, testLogin(e.user.ID, hash, "127.0.0.1", userAgent, nil, time.Now().Add(time.Hour))); err != nil {
+// refreshedLogin is a browser whose session is refreshed while other requests of it
+// are underway: some carry the old refresh token, some the new one.
+type refreshedLogin struct {
+	*raceEnv
+	hub                 *session.EventHub
+	url                 string
+	login, other        auth.NewSession
+	oldToken, newToken  string
+	oldID, newTokenHash string
+}
+
+func newRefreshedLogin(t *testing.T) *refreshedLogin {
+	t.Helper()
+	l := &refreshedLogin{raceEnv: newRaceEnv(t, false), hub: session.NewEventHub(), oldToken: uuid.NewString(), newToken: uuid.NewString()}
+	l.sessions = session.NewRepository(l.db, l.hub)
+	l.newTokenHash = hashRefreshToken(l.newToken)
+	l.login = testLogin(l.user.ID, hashRefreshToken(l.oldToken), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour))
+	l.other = testLogin(l.user.ID, hashRefreshToken(uuid.NewString()), "127.0.0.1", "another", nil, time.Now().Add(time.Hour))
+	for _, s := range []auth.NewSession{l.login, l.other} {
+		if err := l.sessions.Create(l.ctx, s); err != nil {
 			t.Fatalf("create: %v", err)
 		}
 	}
-	revoked := make(chan error, 1)
-	err := e.sessions.RotateSession(e.ctx, oldHash, func(auth.StoredSession) (string, string, string, map[string]string, error) {
-		go func() { revoked <- e.sessions.RevokeOtherSessions(e.ctx, e.user.ID, oldHash) }()
-		testdb.WaitForLocks(t, e.db, 1)
-		return newHash, "127.0.0.1", "ua", nil, nil
+	if err := l.db.QueryRow(l.ctx, `SELECT id::text FROM sessions WHERE refresh_token_hash = $1`, l.login.TokenHash).Scan(&l.oldID); err != nil {
+		t.Fatal(err)
+	}
+	h, r := session.NewHandler(l.sessions, l.hub), chi.NewRouter()
+	r.Use(func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			claims := &auth.Claims{UserID: l.user.ID, LoginID: l.login.LoginID}
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), middleware.ClaimsKey, claims)))
+		})
+	})
+	r.Get("/sessions", h.List)
+	r.Get("/sessions/events", h.Events)
+	r.Delete("/sessions", h.RevokeOthers)
+	r.Delete("/sessions/{id}", h.Revoke)
+	srv := httptest.NewServer(r)
+	t.Cleanup(srv.Close)
+	l.url = srv.URL
+	return l
+}
+
+// refresh replaces the old token by the new one and calls during while the refresh
+// is underway.
+func (l *refreshedLogin) refresh(during func()) {
+	l.t.Helper()
+	err := l.sessions.RotateSession(l.ctx, l.login.TokenHash, func(auth.StoredSession) (string, string, string, map[string]string, error) {
+		during()
+		return l.newTokenHash, "127.0.0.1", "ua", nil, nil
 	})
 	if err != nil {
-		t.Fatalf("rotate: %v", err)
+		l.t.Fatalf("rotate: %v", err)
 	}
+}
+
+func (l *refreshedLogin) send(method, path, refreshToken string) *http.Response {
+	l.t.Helper()
+	req, err := http.NewRequest(method, l.url+path, nil)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: refreshToken})
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	l.t.Cleanup(func() { res.Body.Close() })
+	return res
+}
+
+// events opens the event stream and returns a function that waits for the next event.
+func (l *refreshedLogin) events(refreshToken string) (next func() string) {
+	l.t.Helper()
+	res := l.send(http.MethodGet, "/sessions/events", refreshToken)
+	lines := make(chan string, 100)
+	go func() {
+		defer close(lines)
+		for s := bufio.NewScanner(res.Body); s.Scan(); {
+			if data, ok := strings.CutPrefix(s.Text(), "data: "); ok {
+				lines <- data
+			}
+		}
+	}()
+	wait := func(d time.Duration) string {
+		select {
+		case line := <-lines:
+			return line
+		case <-time.After(d):
+			return "nothing"
+		}
+	}
+	// The stream listens from a moment after its first line on.
+	for i := 0; wait(50*time.Millisecond) != "change"; i++ {
+		if i == 200 {
+			l.t.Fatal("the stream does not listen")
+		}
+		l.hub.Broadcast(l.user.ID)
+	}
+	for wait(200*time.Millisecond) != "nothing" {
+	}
+	return func() string { return wait(5 * time.Second) }
+}
+
+func (l *refreshedLogin) checkActive(name, tokenHash string, want bool) {
+	l.t.Helper()
+	_, err := l.sessions.FindUserIDByHash(l.ctx, tokenHash)
+	if err != nil && !errors.Is(err, session.ErrNotFound) {
+		l.t.Fatal(err)
+	}
+	if active := err == nil; active != want {
+		l.t.Errorf("%s: active=%v want %v", name, active, want)
+	}
+}
+
+func TestRefreshedSession_IsKeptWhenTheOthersAreSignedOut(t *testing.T) {
+	for name, cleanedUp := range map[string]bool{"old session still stored": false, "old session cleaned up": true} {
+		t.Run(name, func(t *testing.T) {
+			l := newRefreshedLogin(t)
+			l.refresh(func() {})
+			if cleanedUp {
+				if _, err := l.db.Exec(l.ctx, `DELETE FROM sessions WHERE refresh_token_hash = $1`, l.login.TokenHash); err != nil {
+					t.Fatal(err)
+				}
+			}
+			next := l.events(l.newToken)
+			if res := l.send(http.MethodDelete, "/sessions", l.oldToken); res.StatusCode != http.StatusNoContent {
+				t.Fatalf("status=%d want 204", res.StatusCode)
+			}
+			if got := next(); got != "change" {
+				t.Errorf("own stream: %q want change", got)
+			}
+			l.checkActive("own session", l.newTokenHash, true)
+			l.checkActive("other session", l.other.TokenHash, false)
+		})
+	}
+}
+
+// The same while the refresh is underway: the request waits for it.
+func TestRefreshedSession_IsKeptWhenTheOthersAreSignedOutMeanwhile(t *testing.T) {
+	l := newRefreshedLogin(t)
+	revoked := make(chan error, 1)
+	l.refresh(func() {
+		go func() { revoked <- l.sessions.RevokeOtherSessions(l.ctx, l.user.ID, l.login.LoginID) }()
+		testdb.WaitForLocks(t, l.db, 1)
+	})
 	if err := <-revoked; err != nil {
 		t.Fatalf("sign out the others: %v", err)
 	}
-	if _, err := e.sessions.FindUserIDByHash(e.ctx, newHash); err != nil {
-		t.Errorf("own session: %v", err)
+	l.checkActive("own session", l.newTokenHash, true)
+	l.checkActive("other session", l.other.TokenHash, false)
+}
+
+func TestRefreshedSession_IsTheCurrentOneInTheList(t *testing.T) {
+	l := newRefreshedLogin(t)
+	l.refresh(func() {})
+	var list []session.SessionInfo
+	if err := json.NewDecoder(l.send(http.MethodGet, "/sessions", l.oldToken).Body).Decode(&list); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := e.sessions.FindUserIDByHash(e.ctx, otherHash); !errors.Is(err, session.ErrNotFound) {
-		t.Errorf("other session: err=%v want ErrNotFound", err)
+	if len(list) != 2 || !list[0].IsCurrent || list[1].IsCurrent || list[0].UserAgent != "ua" {
+		t.Errorf("list: %+v", list)
+	}
+}
+
+// Ending a session must reach the login, whichever token the request or the stream
+// of that browser started with.
+func TestRefreshedSession_EndsWithTheOldOne(t *testing.T) {
+	t.Run("by ID, listed before the refresh", func(t *testing.T) {
+		l := newRefreshedLogin(t)
+		next := l.events(l.oldToken)
+		l.refresh(func() {})
+		if res := l.send(http.MethodDelete, "/sessions/"+l.oldID, l.newToken); res.StatusCode != http.StatusNoContent {
+			t.Errorf("status=%d want 204", res.StatusCode)
+		}
+		if got := next(); got != "revoked" {
+			t.Errorf("stream of the ended session: %q want revoked", got)
+		}
+		l.checkActive("ended session", l.newTokenHash, false)
+		l.checkActive("other session", l.other.TokenHash, true)
+	})
+	for name, end := range map[string]func(l *refreshedLogin) error{
+		"by ID during the refresh":     func(l *refreshedLogin) error { return l.sessions.RevokeByID(l.ctx, l.oldID, l.user.ID) },
+		"by logout during the refresh": func(l *refreshedLogin) error { return l.sessions.Revoke(l.ctx, l.login.TokenHash) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newRefreshedLogin(t)
+			ended := make(chan error, 1)
+			l.refresh(func() {
+				go func() { ended <- end(l) }()
+				testdb.WaitForLocks(t, l.db, 1)
+			})
+			if err := <-ended; err != nil {
+				t.Errorf("end: %v", err)
+			}
+			l.checkActive("ended session", l.newTokenHash, false)
+			l.checkActive("other session", l.other.TokenHash, true)
+		})
+	}
+}
+
+// Requests that were sent before a refresh still name the old session.
+func TestDeleteExpired_LeavesAJustRefreshedSession(t *testing.T) {
+	l := newRefreshedLogin(t)
+	l.refresh(func() {})
+	live := func() bool {
+		t.Helper()
+		if _, err := l.sessions.DeleteExpired(l.ctx); err != nil {
+			t.Fatal(err)
+		}
+		live, err := l.sessions.IsLive(l.ctx, l.user.ID, l.login.LoginID, l.login.TokenHash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return live
+	}
+	if !live() {
+		t.Error("the old session is gone right after the refresh")
+	}
+	if _, err := l.db.Exec(l.ctx, `UPDATE sessions SET last_used_at = now() - interval '6 seconds' WHERE refresh_token_hash = $1`, l.login.TokenHash); err != nil {
+		t.Fatal(err)
+	}
+	live()
+	var rows int
+	if err := l.db.QueryRow(l.ctx, `SELECT count(*) FROM sessions WHERE refresh_token_hash = $1`, l.login.TokenHash).Scan(&rows); err != nil || rows != 0 {
+		t.Errorf("later: rows=%d err=%v want 0", rows, err)
 	}
 }
 

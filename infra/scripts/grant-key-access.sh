@@ -18,9 +18,13 @@ KEY_READER_GID="${KEY_READER_GID:-$KEY_READER_ID}"
 
 # "chmod 640" would also let the entries of an older access control list read the
 # key again. GNU ls marks such a file with a plus sign; other versions may not.
+# Only the exact permissions of a closed file without that sign count as "none"; a
+# dot stands for an SELinux context.
 has_no_acl() {
-  case "$(ls --version 2>/dev/null)" in *"GNU coreutils"*) ;; *) return 1 ;; esac
-  case "$(ls -ld "$KEY_FILE")" in ??????????+*) return 1 ;; esac
+  local version listing
+  version="$(ls --version 2>/dev/null)" && listing="$(ls -ldL "$KEY_FILE" 2>/dev/null)" || return 1
+  case "$version" in *"GNU coreutils"*) ;; *) return 1 ;; esac
+  case "$listing" in "-rw------- "* | "-rw-------. "*) return 0 ;; *) return 1 ;; esac
 }
 
 chmod 700 "$(dirname "$KEY_FILE")"

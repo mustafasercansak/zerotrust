@@ -258,7 +258,7 @@ Rotate the refresh token. The browser sends the `refresh_token` cookie automatic
 
 ### `POST /api/v1/auth/logout`
 
-Revoke the current session.
+Revoke the current session, also when it is being refreshed at the same moment.
 
 **Response `204 No Content`**: clears all auth cookies.
 
@@ -446,7 +446,7 @@ Remove the avatar.
 
 ### `GET /api/v1/sessions`
 
-List the current user's active sessions.
+List the current user's active sessions. `is_current` marks the session of the login that the access token belongs to.
 
 **Response:**
 ```json
@@ -469,13 +469,13 @@ Server-Sent Events stream. Emits a `revoked` event when any of the user's sessio
 
 ### `DELETE /api/v1/sessions`
 
-Revoke all sessions except the current one.
+Revoke all sessions except the current one, which is the session of the login that the access token belongs to.
 
-**Response `204 No Content`**.
+**Response `204 No Content`**. `invalid_request` (400) when the token belongs to no login, as for service accounts.
 
 ### `DELETE /api/v1/sessions/{id}`
 
-Revoke a specific session by ID.
+Revoke a specific session by ID. A refresh gives a session a new ID; the old one keeps working until the hourly clean-up, and for at least 5 seconds.
 
 ---
 

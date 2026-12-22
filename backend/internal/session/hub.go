@@ -2,9 +2,12 @@ package session
 
 import "sync"
 
+// Event names a session by its login, which a refresh does not change. The refresh
+// token does change: a stream may have been opened with an older or a newer one
+// than the request that caused the event.
 type Event struct {
-	Kind        string
-	SessionHash string
+	Kind    string
+	LoginID string
 }
 
 // EventHub fans out session-change signals to connected clients for each user.
@@ -41,8 +44,8 @@ func (h *EventHub) Broadcast(userID string) {
 	h.BroadcastEvent(userID, Event{Kind: "change"})
 }
 
-func (h *EventHub) BroadcastRevoked(userID, sessionHash string) {
-	h.BroadcastEvent(userID, Event{Kind: "revoked", SessionHash: sessionHash})
+func (h *EventHub) BroadcastRevoked(userID, loginID string) {
+	h.BroadcastEvent(userID, Event{Kind: "revoked", LoginID: loginID})
 }
 
 // BroadcastRevokedAll signals every connected client for userID that their
@@ -51,11 +54,11 @@ func (h *EventHub) BroadcastRevokedAll(userID string) {
 	h.BroadcastEvent(userID, Event{Kind: "revoked_all"})
 }
 
-// BroadcastRevokedOthers signals that all sessions EXCEPT keepHash were
-// revoked. The client whose hash matches keepHash gets a plain "change"
-// (its session is still alive); every other client gets "revoked".
-func (h *EventHub) BroadcastRevokedOthers(userID, keepHash string) {
-	h.BroadcastEvent(userID, Event{Kind: "revoked_others", SessionHash: keepHash})
+// BroadcastRevokedOthers signals that all sessions EXCEPT that of keepLoginID were
+// revoked. The clients of that login get a plain "change" (their session is still
+// alive); every other client gets "revoked".
+func (h *EventHub) BroadcastRevokedOthers(userID, keepLoginID string) {
+	h.BroadcastEvent(userID, Event{Kind: "revoked_others", LoginID: keepLoginID})
 }
 
 func (h *EventHub) BroadcastEvent(userID string, event Event) {

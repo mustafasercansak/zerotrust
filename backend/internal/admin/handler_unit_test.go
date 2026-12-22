@@ -190,7 +190,7 @@ type mockSessionManagerUnit struct {
 	lastRevokeUserID string
 }
 
-func (m *mockSessionManagerUnit) ListForUser(_ context.Context, userID, currentHash string) ([]session.SessionInfo, error) {
+func (m *mockSessionManagerUnit) ListForUser(_ context.Context, userID, currentLoginID string) ([]session.SessionInfo, error) {
 	m.lastListUserID = userID
 	if m.listErr != nil {
 		return nil, m.listErr

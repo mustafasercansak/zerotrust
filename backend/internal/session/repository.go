@@ -268,24 +268,50 @@ func (r *Repository) RotateSession(
 	return tx.Commit(ctx)
 }
 
-// Revoke marks a session as revoked and records the last-used timestamp.
+// Revoke signs out the login that the refresh token with this hash belongs to.
 func (r *Repository) Revoke(ctx context.Context, hash string) error {
-	var userID string
-	err := r.db.QueryRow(ctx, `
-		UPDATE sessions
-		SET is_revoked = true, last_used_at = now(), revoked_reason = 'logout'
-		WHERE refresh_token_hash = $1
-		  AND is_revoked = false
-		RETURNING user_id
-	`, hash).Scan(&userID)
+	userID, _, err := r.endLogin(ctx, "logout", `refresh_token_hash = $1`, hash)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil
-		}
 		return err
 	}
 	r.hub.Broadcast(userID)
-	return err
+	return nil
+}
+
+// endLogin ends the active session of the login that the matching session row
+// belongs to. That row may have been replaced by a refresh: the login goes on in
+// another one, which must end instead. A refresh that is underway holds the user
+// row, so its new session is seen here. Returns ErrNotFound if nothing was active.
+func (r *Repository) endLogin(ctx context.Context, reason, match string, args ...any) (userID, loginID string, err error) {
+	tx, err := r.db.Begin(ctx)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback(ctx) //nolint:errcheck
+	err = tx.QueryRow(ctx, `SELECT user_id::text, login_id::text FROM sessions WHERE `+match, args...).Scan(&userID, &loginID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if err := user.HoldAlone(ctx, tx, userID); err != nil {
+		return "", "", err
+	}
+	tag, err := tx.Exec(ctx, `
+		UPDATE sessions SET is_revoked = true, last_used_at = now(), revoked_reason = $3
+		WHERE user_id = $1 AND login_id = $2 AND is_revoked = false
+	`, userID, loginID, reason)
+	if err != nil {
+		return "", "", err
+	}
+	if tag.RowsAffected() == 0 {
+		return "", "", ErrNotFound
+	}
+	return userID, loginID, tx.Commit(ctx)
 }
 
 // CheckReuse looks up whether the given token hash belongs to a session that
@@ -350,11 +376,9 @@ func (r *Repository) revokeGeneration(ctx context.Context, userID string) error 
 	return tx.Commit(ctx)
 }
 
-// RevokeOtherSessions revokes every active session for userID EXCEPT the one
-// identified by currentHash. Used for "sign out all other devices".
-// The session is recognised by its login: a refresh that finished while this
-// waited for the user row has given it another hash.
-func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, currentHash string) error {
+// RevokeOtherSessions revokes every active session for userID EXCEPT that of the
+// login currentLoginID. Used for "sign out all other devices".
+func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, currentLoginID string) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -368,9 +392,8 @@ func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, currentHas
 		WHERE user_id = $1
 		  AND is_revoked = false
 		  AND expires_at > now()
-		  AND refresh_token_hash != $2
-		  AND login_id IS DISTINCT FROM (SELECT login_id FROM sessions WHERE refresh_token_hash = $2)
-	`, userID, currentHash)
+		  AND login_id <> $2
+	`, userID, currentLoginID)
 	if err != nil {
 		return err
 	}
@@ -378,7 +401,7 @@ func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, currentHas
 		return err
 	}
 	if tag.RowsAffected() > 0 {
-		r.hub.BroadcastRevokedOthers(userID, currentHash)
+		r.hub.BroadcastRevokedOthers(userID, currentLoginID)
 	}
 	return nil
 }
@@ -397,9 +420,9 @@ type SessionInfo struct {
 }
 
 // ListForUser returns all active sessions for a user.
-// currentHash is the SHA-256 hex of the caller's refresh token; matching rows
-// have IsCurrent = true. Pass "" to skip current-session detection.
-func (r *Repository) ListForUser(ctx context.Context, userID, currentHash string) ([]SessionInfo, error) {
+// currentLoginID is the caller's login; its session has IsCurrent = true.
+// Pass "" to skip current-session detection.
+func (r *Repository) ListForUser(ctx context.Context, userID, currentLoginID string) ([]SessionInfo, error) {
 	rows, err := r.db.Query(ctx, `
 		SELECT id::text,
 		       COALESCE(host(ip_address), ''),
@@ -407,15 +430,15 @@ func (r *Repository) ListForUser(ctx context.Context, userID, currentHash string
 		       COALESCE(device_info, '{}'::jsonb),
 		       created_at,
 		       last_used_at,
-		       (refresh_token_hash = $2) AS is_current
+		       (login_id::text = $2) AS is_current
 		FROM sessions
 		WHERE user_id = $1
 		  AND is_revoked = false
 		  AND expires_at > now()
 		  AND COALESCE(last_used_at, created_at) > now() - $3::interval
-		ORDER BY (refresh_token_hash = $2) DESC,
+		ORDER BY is_current DESC,
 		         COALESCE(last_used_at, created_at) DESC
-	`, userID, currentHash, r.activeWindow(ctx))
+	`, userID, currentLoginID, r.activeWindow(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -471,22 +494,15 @@ func normalizeDeviceInfo(deviceInfo map[string]string) []byte {
 	return b
 }
 
-// RevokeByID revokes a specific session owned by userID. Returns ErrNotFound if
-// the session does not exist, is already revoked, or belongs to a different user.
+// RevokeByID revokes a specific session owned by userID, also when it was
+// refreshed since the caller listed it. Returns ErrNotFound if the session does
+// not exist, has already ended, or belongs to a different user.
 func (r *Repository) RevokeByID(ctx context.Context, id, userID string) error {
-	var tokenHash string
-	err := r.db.QueryRow(ctx, `
-		UPDATE sessions SET is_revoked = true, last_used_at = now(), revoked_reason = 'revoke_by_id'
-		WHERE id = $1 AND user_id = $2 AND is_revoked = false
-		RETURNING refresh_token_hash
-	`, id, userID).Scan(&tokenHash)
+	_, loginID, err := r.endLogin(ctx, "revoke_by_id", `id = $1 AND user_id = $2`, id, userID)
 	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return ErrNotFound
-		}
 		return err
 	}
-	r.hub.BroadcastRevoked(userID, tokenHash)
+	r.hub.BroadcastRevoked(userID, loginID)
 	r.hub.Broadcast(userID)
 	return nil
 }
@@ -519,7 +535,7 @@ func (r *Repository) RevokeStaleInitialSessions(ctx context.Context) (int64, err
 		)
 		UPDATE sessions SET is_revoked = true, last_used_at = now(), revoked_reason = 'stale_initial'
 		WHERE id IN (SELECT id FROM stale)
-		RETURNING user_id, refresh_token_hash
+		RETURNING user_id, login_id::text
 	`, staleInitialCutoffSQL)
 	if err != nil {
 		return 0, err
@@ -528,31 +544,34 @@ func (r *Repository) RevokeStaleInitialSessions(ctx context.Context) (int64, err
 
 	var count int64
 	for rows.Next() {
-		var userID, tokenHash string
-		if err := rows.Scan(&userID, &tokenHash); err != nil {
+		var userID, loginID string
+		if err := rows.Scan(&userID, &loginID); err != nil {
 			return count, err
 		}
 		count++
 		// Notify the stale session itself (if SSE still open) and all other
 		// sessions for this user (they'll see "change" → refresh list → snackbar).
-		r.hub.BroadcastRevoked(userID, tokenHash)
+		r.hub.BroadcastRevoked(userID, loginID)
 	}
 	return count, rows.Err()
 }
 
 // DeleteExpired removes all expired and revoked sessions. Run periodically: like
-// RevokeStaleInitialSessions it leaves locked sessions to the next run.
+// RevokeStaleInitialSessions it leaves locked sessions to the next run. A session
+// that was refreshed a moment ago stays as well: requests sent before the refresh
+// still name it.
 func (r *Repository) DeleteExpired(ctx context.Context) (int64, error) {
 	tag, err := r.db.Exec(ctx, `
 		WITH ended AS MATERIALIZED (
 			SELECT id FROM sessions
 			WHERE expires_at < now()
-			   OR is_revoked = true
+			   OR (is_revoked = true
+			       AND (revoked_reason IS DISTINCT FROM 'rotation' OR COALESCE(last_used_at, created_at) <= now() - $2::interval))
 			   OR COALESCE(last_used_at, created_at) <= now() - $1::interval
 			FOR UPDATE SKIP LOCKED
 		)
 		DELETE FROM sessions WHERE id IN (SELECT id FROM ended)
-	`, r.activeWindow(ctx))
+	`, r.activeWindow(ctx), tokenReuseGraceSQL)
 	if err != nil {
 		return 0, err
 	}

@@ -41,7 +41,7 @@ It is **not** designed to protect against:
 | Cookie | Flags | Notes |
 |---|---|---|
 | `access_token` | `httpOnly`, `SameSite=Strict`, `Secure` (prod) | Not readable by JS; protects against XSS-based token theft |
-| `refresh_token` | `httpOnly`, `SameSite=Strict`, `Secure` (prod), `Path=/` | Also read by other endpoints to recognise the current session (session list, step-up MFA, CSRF check). Lives as long as the session (`session_absolute_timeout_seconds`) |
+| `refresh_token` | `httpOnly`, `SameSite=Strict`, `Secure` (prod), `Path=/` | Also read by step-up MFA and the CSRF check. The current session itself is recognised by the login ID in the access token, which a refresh does not change. Lives as long as the session (`session_absolute_timeout_seconds`) |
 | `csrf_token` | `SameSite=Strict`, `Secure` (prod) | Readable by JS; paired with `X-CSRF-Token` header for CSRF defense |
 
 The `Secure` flag is controlled by `COOKIES_SECURE` and must be `true` in any HTTPS deployment.
@@ -193,7 +193,7 @@ When `device_trust_enabled = true`, the server validates the client's reported O
 
 The authorize endpoint checks a request once and keeps it in Redis for 10 minutes. The consent page only receives its ID, and the consent call can approve or deny exactly that request: the redirect address, scopes, PKCE challenge, nonce and state come from the stored request. It must come from the same user, signed in at least as recently as when the request was checked, and works once.
 
-Known limit: when the browser loses the answer to an approval after the server stored the code, sending the approval again returns `invalid_authorization_request`. The user starts again at the client. Nothing is lost: the unused code expires, and no access was granted. The server does not keep the answer for a second try, because every stored answer is one more place from which a code could be taken.
+Known limit: when the browser loses the answer to an approval after the server stored the code, sending the approval again returns `invalid_authorization_request`. The user has to start again at the client and give the consent again; the unused code expires. The server does not keep the answer for a second try, because every stored answer is one more place from which a code could be taken.
 
 When a client asks for a new sign-in (`prompt=login` or `max_age`), the server also remembers when it sent the user to the login page. Only a sign-in after that moment completes the request, once. Nothing in the address can replace it.
 

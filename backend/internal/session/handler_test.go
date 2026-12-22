@@ -21,7 +21,7 @@ type fakeStore struct {
 	listForUserErr     error
 	listForUserCalled  bool
 	listForUserUserID  string
-	listForUserHash    string
+	listForUserLogin   string
 	revokeByIDErr      error
 	revokeOthersErr    error
 	revokeByIDCalled   bool
@@ -29,13 +29,13 @@ type fakeStore struct {
 	revokeByIDID       string
 	revokeByIDUserID   string
 	revokeOthersUserID string
-	revokeOthersHash   string
+	revokeOthersLogin  string
 }
 
-func (s *fakeStore) ListForUser(ctx context.Context, userID, currentHash string) ([]SessionInfo, error) {
+func (s *fakeStore) ListForUser(ctx context.Context, userID, currentLoginID string) ([]SessionInfo, error) {
 	s.listForUserCalled = true
 	s.listForUserUserID = userID
-	s.listForUserHash = currentHash
+	s.listForUserLogin = currentLoginID
 	if s.listForUserErr != nil {
 		return nil, s.listForUserErr
 	}
@@ -49,15 +49,15 @@ func (s *fakeStore) RevokeByID(ctx context.Context, id, userID string) error {
 	return s.revokeByIDErr
 }
 
-func (s *fakeStore) RevokeOtherSessions(ctx context.Context, userID, currentHash string) error {
+func (s *fakeStore) RevokeOtherSessions(ctx context.Context, userID, currentLoginID string) error {
 	s.revokeOthersCalled = true
 	s.revokeOthersUserID = userID
-	s.revokeOthersHash = currentHash
+	s.revokeOthersLogin = currentLoginID
 	return s.revokeOthersErr
 }
 
 func withClaims(r *http.Request, userID string) *http.Request {
-	claims := &auth.Claims{UserID: userID}
+	claims := &auth.Claims{UserID: userID, LoginID: "login1"}
 	ctx := context.WithValue(r.Context(), authmw.ClaimsKey, claims)
 	return r.WithContext(ctx)
 }
@@ -159,8 +159,8 @@ func TestList_Success(t *testing.T) {
 	if store.listForUserUserID != "u1" {
 		t.Fatalf("unexpected user id %q", store.listForUserUserID)
 	}
-	if store.listForUserHash == "" || store.listForUserHash == "raw-refresh-token" {
-		t.Fatalf("expected hashed refresh token, got %q", store.listForUserHash)
+	if store.listForUserLogin != "login1" {
+		t.Fatalf("current login=%q want login1", store.listForUserLogin)
 	}
 
 	var payload []SessionInfo
@@ -215,7 +215,7 @@ func TestRevoke_ByID_NotFound(t *testing.T) {
 	}
 }
 
-func TestRevokeOthers_Success_WithRefreshCookie(t *testing.T) {
+func TestRevokeOthers_KeepsTheLoginOfTheAccessToken(t *testing.T) {
 	store := &fakeStore{}
 	h := NewHandler(store, NewEventHub())
 
@@ -235,20 +235,19 @@ func TestRevokeOthers_Success_WithRefreshCookie(t *testing.T) {
 	if store.revokeOthersUserID != "u1" {
 		t.Fatalf("unexpected user id %q", store.revokeOthersUserID)
 	}
-	if store.revokeOthersHash == "" {
-		t.Fatal("expected hashed refresh token to be passed")
-	}
-	if store.revokeOthersHash == "raw-refresh-token" {
-		t.Fatal("expected refresh token to be hashed before passing to store")
+	if store.revokeOthersLogin != "login1" {
+		t.Fatalf("login to keep=%q want login1", store.revokeOthersLogin)
 	}
 }
 
-func TestRevokeOthers_FailsWithoutRefreshCookie(t *testing.T) {
+// A service token belongs to no login: nothing could be kept.
+func TestRevokeOthers_FailsWithoutALogin(t *testing.T) {
 	store := &fakeStore{}
 	h := NewHandler(store, NewEventHub())
 
 	req := httptest.NewRequest(http.MethodDelete, "/api/v1/sessions", nil)
-	req = withClaims(req, "u1")
+	req = req.WithContext(context.WithValue(req.Context(), authmw.ClaimsKey, &auth.Claims{SubType: auth.SubTypeService}))
+	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "raw-refresh-token"})
 	rr := httptest.NewRecorder()
 
 	h.RevokeOthers(rr, req)
@@ -257,7 +256,7 @@ func TestRevokeOthers_FailsWithoutRefreshCookie(t *testing.T) {
 		t.Fatalf("status=%d want=%d body=%s", rr.Code, http.StatusBadRequest, rr.Body.String())
 	}
 	if store.revokeOthersCalled {
-		t.Fatal("store should not be called when refresh cookie is missing")
+		t.Fatal("store should not be called without a login")
 	}
 }
 
@@ -332,7 +331,8 @@ func runEventStream(t *testing.T, req *http.Request, hub *EventHub, drive func(r
 
 func runEventStreamWithHandler(t *testing.T, h *Handler, req *http.Request, hub *EventHub, drive func(rec *httptest.ResponseRecorder, cancel context.CancelFunc)) string {
 	t.Helper()
-	ctx, cancel := context.WithCancel(req.Context())
+	// A stream that should have ended by itself is closed and then fails the test.
+	ctx, cancel := context.WithTimeout(req.Context(), 5*time.Second)
 	defer cancel()
 	req = req.WithContext(ctx)
 	rr := httptest.NewRecorder()
@@ -355,7 +355,7 @@ func TestEvents_RevokedCurrentSessionEndsStream(t *testing.T) {
 	req = withClaims(req, "u1")
 	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "raw-refresh-token"})
 	body := runEventStream(t, req, hub, func(_ *httptest.ResponseRecorder, _ context.CancelFunc) {
-		hub.BroadcastRevoked("u1", hashRefreshToken("raw-refresh-token"))
+		hub.BroadcastRevoked("u1", "login1")
 	})
 
 	if !strings.Contains(body, "data: revoked") {
@@ -391,7 +391,7 @@ func TestEvents_RevokedOthersForKeeperSendsChange(t *testing.T) {
 	req = withClaims(req, "u1")
 	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "raw-refresh-token"})
 	body := runEventStream(t, req, hub, func(rr *httptest.ResponseRecorder, cancel context.CancelFunc) {
-		hub.BroadcastRevokedOthers("u1", hashRefreshToken("raw-refresh-token"))
+		hub.BroadcastRevokedOthers("u1", "login1")
 		deadline := time.Now().Add(time.Second)
 		for time.Now().Before(deadline) {
 			if strings.Contains(rr.Body.String(), "data: change") {
