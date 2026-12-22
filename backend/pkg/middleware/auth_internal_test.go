@@ -251,7 +251,7 @@ func TestAuthenticate(t *testing.T) {
 			t.Fatalf("failed to generate service token: %v", err)
 		}
 
-		proof, err := auth.GenerateDPoPProofForTest(priv, "GET", "/api/resource")
+		proof, err := auth.GenerateDPoPProofForTest(priv, "GET", "/api/resource", resp.AccessToken)
 		if err != nil {
 			t.Fatalf("failed to generate proof: %v", err)
 		}
@@ -264,6 +264,27 @@ func TestAuthenticate(t *testing.T) {
 
 		if rr.Code != http.StatusOK {
 			t.Fatalf("expected status 200, got %d. Body: %s", rr.Code, rr.Body.String())
+		}
+
+		// A proof made for another token of the same key is refused.
+		other, err := auth.GenerateServiceToken(ks, "client1", "service1", []string{"admin"}, time.Hour, jkt)
+		if err != nil {
+			t.Fatalf("second token: %v", err)
+		}
+		mr.FlushAll() // the test proof reuses its jti
+		req.Header.Set("Authorization", "DPoP "+other.AccessToken)
+		rr = httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Errorf("proof of another token: status=%d, want 401", rr.Code)
+		}
+
+		// The DPoP scheme of RFC 9449 is accepted next to Bearer.
+		req.Header.Set("Authorization", "DPoP "+resp.AccessToken)
+		rr = httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Errorf("DPoP scheme: status=%d, want 200: %s", rr.Code, rr.Body.String())
 		}
 	})
 }

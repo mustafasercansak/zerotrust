@@ -154,6 +154,34 @@ func isSafeOIDCError(err error) bool {
 		errors.Is(err, ErrRefreshTokenReuse)
 }
 
+// reauthParam carries the time from which on a sign-in counts as the
+// re-authentication the client asked for. Without it a request with prompt=login
+// or max_age=0 would be sent back to the login page after every sign-in.
+// Changing it gains nothing: whoever can edit the request can also drop prompt
+// and max_age, and clients check auth_time in the ID token.
+const reauthParam = "reauth_after"
+
+// redirectToLogin sends the browser to the login page and from there back to
+// this request.
+func (h *Handler) redirectToLogin(w http.ResponseWriter, r *http.Request, reauth bool) {
+	back := r.RequestURI
+	if reauth {
+		target := *r.URL
+		q := target.Query()
+		q.Set(reauthParam, strconv.FormatInt(time.Now().Unix(), 10))
+		target.RawQuery = q.Encode()
+		back = target.RequestURI()
+	}
+	http.Redirect(w, r, h.publicAppURL+"/auth/login?redirect_to="+url.QueryEscape(back), http.StatusFound)
+}
+
+// reauthenticated reports whether the user signed in again after this request
+// was sent to the login page.
+func reauthenticated(r *http.Request, claims *auth.Claims) bool {
+	since, err := strconv.ParseInt(r.URL.Query().Get(reauthParam), 10, 64)
+	return err == nil && claims != nil && claims.AuthenticatedAt().Unix() >= since
+}
+
 // Authorize handles the initial GET /oauth2/authorize endpoint
 func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 	clientID := r.URL.Query().Get("client_id")
@@ -179,14 +207,13 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 	prompt := r.URL.Query().Get("prompt")
 	state := r.URL.Query().Get("state")
 
+	claims := h.sessionClaims(r)
 	// prompt=login: force re-authentication regardless of existing session.
-	if prompt == "login" {
-		loginURL := h.publicAppURL + "/auth/login?redirect_to=" + url.QueryEscape(r.RequestURI)
-		http.Redirect(w, r, loginURL, http.StatusFound)
+	if prompt == "login" && !reauthenticated(r, claims) {
+		h.redirectToLogin(w, r, true)
 		return
 	}
 
-	claims := h.sessionClaims(r)
 	if claims != nil && h.authSvc != nil {
 		if err := h.authSvc.EvaluateNavigation(r.Context(), claims, r.RemoteAddr); err != nil {
 			if status, _ := authmw.AccessDenial(err); status == http.StatusForbidden {
@@ -203,23 +230,21 @@ func (h *Handler) Authorize(w http.ResponseWriter, r *http.Request) {
 			authorizeRedirectError(w, r, redirectURI, "login_required", state)
 			return
 		}
-		loginURL := h.publicAppURL + "/auth/login?redirect_to=" + url.QueryEscape(r.RequestURI)
-		http.Redirect(w, r, loginURL, http.StatusFound)
+		h.redirectToLogin(w, r, r.URL.Query().Get("max_age") != "")
 		return
 	}
 
-	// OIDC Core §3.1.2.1: if max_age is specified and the session is at least
-	// that many seconds old, force re-authentication. Use duration comparison
-	// so max_age=0 ("must just have authenticated") always triggers re-auth.
+	// OIDC Core §3.1.2.1: if max_age is specified and the user signed in at least
+	// that many seconds ago, force re-authentication. max_age=0 ("must just have
+	// authenticated") therefore always asks once.
 	if maxAgeStr := r.URL.Query().Get("max_age"); maxAgeStr != "" {
 		if maxAge, err := strconv.ParseInt(maxAgeStr, 10, 64); err == nil && maxAge >= 0 {
-			if time.Since(claims.IssuedAt.Time) >= time.Duration(maxAge)*time.Second {
+			if int64(time.Since(claims.AuthenticatedAt()).Seconds()) >= maxAge && !reauthenticated(r, claims) {
 				if prompt == "none" {
 					authorizeRedirectError(w, r, redirectURI, "login_required", state)
 					return
 				}
-				loginURL := h.publicAppURL + "/auth/login?redirect_to=" + url.QueryEscape(r.RequestURI)
-				http.Redirect(w, r, loginURL, http.StatusFound)
+				h.redirectToLogin(w, r, true)
 				return
 			}
 		}
@@ -335,6 +360,7 @@ func (h *Handler) Consent(w http.ResponseWriter, r *http.Request) {
 		req.CodeChallenge,
 		req.CodeChallengeMethod,
 		req.Nonce,
+		claims.AuthenticatedAt(),
 	)
 	if err != nil {
 		slog.Error("oidc auth code creation failed", "error", err, "client_id", req.ClientID)
@@ -647,6 +673,11 @@ func (h *Handler) CreateClient(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validRedirectURIs(req.RedirectURIs) {
+		http.Error(w, `{"error":"invalid_redirect_uri"}`, http.StatusBadRequest)
+		return
+	}
+
 	secretBytes := make([]byte, 32)
 	if _, err := rand.Read(secretBytes); err != nil {
 		http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
@@ -740,6 +771,11 @@ func (h *Handler) UpdateClient(w http.ResponseWriter, r *http.Request) {
 	var req UpdateClientRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, `{"error":"invalid_request"}`, http.StatusBadRequest)
+		return
+	}
+
+	if !validRedirectURIs(req.RedirectURIs) {
+		http.Error(w, `{"error":"invalid_redirect_uri"}`, http.StatusBadRequest)
 		return
 	}
 

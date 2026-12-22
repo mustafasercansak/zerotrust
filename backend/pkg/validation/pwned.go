@@ -14,6 +14,11 @@ import (
 // PwnedAPIURL is the endpoint for the HaveIBeenPwned range API.
 var PwnedAPIURL = "https://api.pwnedpasswords.com/range/"
 
+// PwnedCheckEnabled turns the breach check on or off. Networks without internet
+// access switch it off, otherwise every new password waits for the timeout.
+// Set once at startup.
+var PwnedCheckEnabled = true
+
 // HTTPClient allows mocking or custom configurations in tests.
 var HTTPClient = &http.Client{
 	Timeout: 1500 * time.Millisecond,
@@ -24,7 +29,7 @@ var HTTPClient = &http.Client{
 // If the API call fails or times out, it fails open (returns false, nil) to avoid
 // locking out users.
 func IsPasswordPwned(password string) (bool, error) {
-	if len(password) == 0 {
+	if len(password) == 0 || !PwnedCheckEnabled {
 		return false, nil
 	}
 

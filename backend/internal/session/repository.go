@@ -16,7 +16,9 @@ import (
 
 var ErrNotFound = errors.New("session_not_found")
 
-const activeSessionWindowSQL = "5 minutes"
+// defaultIdleTimeoutSeconds matches the default of both idle timeout settings.
+const defaultIdleTimeoutSeconds = 300
+
 const tokenReuseGraceSQL = "5 seconds"
 
 type geoIPService interface {
@@ -34,6 +36,8 @@ type Repository struct {
 	hub   *EventHub
 	geoip geoIPService
 	oidc  oidcRefreshRevoker
+
+	settings SettingReader
 }
 
 func NewRepository(db *pgxpool.Pool, hub *EventHub) *Repository {
@@ -48,6 +52,34 @@ func (r *Repository) SetGeoIP(g geoIPService) {
 // RevokeAllForUser should also clear.
 func (r *Repository) SetOIDCRefreshRevoker(v oidcRefreshRevoker) {
 	r.oidc = v
+}
+
+// SettingReader reads the configured idle timeouts.
+type SettingReader interface {
+	GetInt(ctx context.Context, key string, defaultVal int) int
+}
+
+// SetSettings registers the settings that decide how long a session without
+// activity still counts as active.
+func (r *Repository) SetSettings(s SettingReader) {
+	r.settings = s
+}
+
+// activeWindow is the longest idle time any session may have, as a PostgreSQL
+// interval. The refresh enforces the exact timeout per role; the queries here
+// only must not hide or delete a session that could still be refreshed.
+func (r *Repository) activeWindow(ctx context.Context) string {
+	seconds := defaultIdleTimeoutSeconds
+	if r.settings != nil {
+		seconds = max(
+			r.settings.GetInt(ctx, "session_idle_timeout_seconds", defaultIdleTimeoutSeconds),
+			r.settings.GetInt(ctx, "session_idle_timeout_seconds_admin", defaultIdleTimeoutSeconds),
+		)
+	}
+	if seconds <= 0 {
+		seconds = defaultIdleTimeoutSeconds
+	}
+	return fmt.Sprintf("%d seconds", seconds)
 }
 
 // Create inserts a new session. ip is the client address (host:port or bare host).
@@ -93,7 +125,7 @@ func (r *Repository) FindUserIDByHash(ctx context.Context, hash string) (string,
 		  AND expires_at > now()
 		  AND COALESCE(last_used_at, created_at) > now() - $2::interval
 		LIMIT 1
-	`, hash, activeSessionWindowSQL).Scan(&userID)
+	`, hash, r.activeWindow(ctx)).Scan(&userID)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return "", ErrNotFound
@@ -114,7 +146,7 @@ func (r *Repository) FindUserIDByHash(ctx context.Context, hash string) (string,
 func (r *Repository) RotateSession(
 	ctx context.Context,
 	oldHash string,
-	generate func(userID string, lastActiveAt, currentExpiresAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error),
+	generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error),
 ) error {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
@@ -125,13 +157,14 @@ func (r *Repository) RotateSession(
 	var userID string
 	var lastActiveAt time.Time
 	var currentExpiresAt time.Time
+	var authenticatedAt time.Time
 	err = tx.QueryRow(ctx, `
-		SELECT user_id, COALESCE(last_used_at, created_at), expires_at FROM sessions
+		SELECT user_id, COALESCE(last_used_at, created_at), expires_at, authenticated_at FROM sessions
 		WHERE refresh_token_hash = $1
 		  AND is_revoked = false
 		  AND expires_at > now()
 		FOR UPDATE
-	`, oldHash).Scan(&userID, &lastActiveAt, &currentExpiresAt)
+	`, oldHash).Scan(&userID, &lastActiveAt, &currentExpiresAt, &authenticatedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
@@ -139,7 +172,7 @@ func (r *Repository) RotateSession(
 		return err
 	}
 
-	newHash, ip, ua, deviceInfo, expiresAt, err := generate(userID, lastActiveAt, currentExpiresAt)
+	newHash, ip, ua, deviceInfo, expiresAt, err := generate(userID, lastActiveAt, currentExpiresAt, authenticatedAt)
 	if err != nil {
 		return err
 	}
@@ -157,9 +190,9 @@ func (r *Repository) RotateSession(
 	// last_used_at = now() marks this as a rotated (confirmed-active) session so
 	// the stale-session cleanup can distinguish it from a never-refreshed initial login.
 	if _, err = tx.Exec(ctx, `
-		INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, device_info, expires_at, last_used_at)
-		VALUES ($1, $2, $3, $4, $5, $6, now())
-	`, userID, newHash, parseAddr(ip), ua, normalizeDeviceInfo(deviceInfo), expiresAt); err != nil {
+		INSERT INTO sessions (user_id, refresh_token_hash, ip_address, user_agent, device_info, expires_at, last_used_at, authenticated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, now(), $7)
+	`, userID, newHash, parseAddr(ip), ua, normalizeDeviceInfo(deviceInfo), expiresAt, authenticatedAt); err != nil {
 		return err
 	}
 
@@ -302,7 +335,7 @@ func (r *Repository) ListForUser(ctx context.Context, userID, currentHash string
 		  AND COALESCE(last_used_at, created_at) > now() - $3::interval
 		ORDER BY (refresh_token_hash = $2) DESC,
 		         COALESCE(last_used_at, created_at) DESC
-	`, userID, currentHash, activeSessionWindowSQL)
+	`, userID, currentHash, r.activeWindow(ctx))
 	if err != nil {
 		return nil, err
 	}
@@ -427,7 +460,7 @@ func (r *Repository) DeleteExpired(ctx context.Context) (int64, error) {
 		WHERE expires_at < now()
 		   OR is_revoked = true
 		   OR COALESCE(last_used_at, created_at) <= now() - $1::interval
-	`, activeSessionWindowSQL)
+	`, r.activeWindow(ctx))
 	if err != nil {
 		return 0, err
 	}

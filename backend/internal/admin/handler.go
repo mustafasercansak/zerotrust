@@ -262,6 +262,9 @@ func (h *Handler) UpdateRoles(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "role_escalation_forbidden")
 		return
 	}
+	if before, err := h.userSvc.FindByID(r.Context(), userID); err == nil && before != nil {
+		middleware.SetAuditChange(r.Context(), "roles", before.Roles, req.Roles)
+	}
 	if err := h.userSvc.SetRoles(r.Context(), userID, req.Roles); err != nil {
 		switch {
 		case errors.Is(err, user.ErrUnknownRole):
@@ -301,6 +304,9 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
+	}
+	if before, err := h.userSvc.FindByID(r.Context(), userID); err == nil && before != nil {
+		middleware.SetAuditChange(r.Context(), "is_active", before.IsActive, req.IsActive)
 	}
 	if err := h.userSvc.SetActive(r.Context(), userID, req.IsActive); err != nil {
 		switch {
@@ -356,6 +362,11 @@ func (h *Handler) BulkSetStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Up to 200 users: the record lists them instead of each one's old status.
+	if extras := middleware.AuditExtrasFrom(r.Context()); extras != nil {
+		extras.Set("user_ids", filtered)
+		extras.Set("is_active", req.IsActive)
+	}
 	if err := h.userSvc.BulkSetActive(r.Context(), filtered, req.IsActive); err != nil {
 		switch {
 		case errors.Is(err, user.ErrLastAdmin):

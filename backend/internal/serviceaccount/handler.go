@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"reflect"
 	"strconv"
 	"time"
 
@@ -21,12 +23,13 @@ type Handler struct {
 }
 
 type serviceAccountService interface {
-	Create(ctx context.Context, name, createdBy string, caller *auth.Claims, scopes []string, expiresAt *time.Time) (*ServiceAccount, string, error)
-	Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool) (*ServiceAccount, error)
+	Create(ctx context.Context, name, createdBy string, caller *auth.Claims, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error)
+	Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error)
+	Get(ctx context.Context, id string) (*ServiceAccount, error)
 	List(ctx context.Context, p ListParams) (ListResult, error)
 	Revoke(ctx context.Context, id string) error
 	SetActive(ctx context.Context, id string, active bool) error
-	RotateSecret(ctx context.Context, id string) (*ServiceAccount, string, error)
+	RotateSecret(ctx context.Context, id string, caller *auth.Claims, revokeOld bool) (*ServiceAccount, string, error)
 }
 
 func NewHandler(svc *Service, hub *EventHub, authSvc *auth.Service) *Handler {
@@ -41,6 +44,8 @@ type saResponse struct {
 	Scopes    []string `json:"scopes"`
 	CreatedAt string   `json:"created_at"`
 	ExpiresAt *string  `json:"expires_at"`
+	// DPoPRequired: tokens are only issued with a DPoP proof.
+	DPoPRequired bool `json:"dpop_required"`
 }
 
 // createResponse is returned only on creation — includes the plaintext secret shown once.
@@ -67,6 +72,8 @@ func toResponse(sa *ServiceAccount) saResponse {
 		Scopes:    scopes,
 		CreatedAt: sa.CreatedAt.Format("2006-01-02T15:04:05Z"),
 		ExpiresAt: expiresAt,
+
+		DPoPRequired: sa.DPoPRequired,
 	}
 }
 
@@ -102,6 +109,8 @@ type createRequest struct {
 	Name      string   `json:"name"`
 	Scopes    []string `json:"scopes"`
 	ExpiresAt *string  `json:"expires_at"`
+
+	DPoPRequired bool `json:"dpop_required"`
 }
 
 type updateRequest struct {
@@ -109,6 +118,28 @@ type updateRequest struct {
 	Scopes    []string `json:"scopes"`
 	ExpiresAt *string  `json:"expires_at"`
 	IsActive  bool     `json:"is_active"`
+
+	// Absent keeps the stored value, so older clients do not switch it off.
+	DPoPRequired *bool `json:"dpop_required"`
+}
+
+// auditChanges records the fields in which after differs from before.
+func auditChanges(ctx context.Context, before, after *ServiceAccount) {
+	b, a := toResponse(before), toResponse(after)
+	for _, f := range []struct {
+		name     string
+		old, new any
+	}{
+		{"name", b.Name, a.Name},
+		{"is_active", b.IsActive, a.IsActive},
+		{"scopes", b.Scopes, a.Scopes},
+		{"expires_at", b.ExpiresAt, a.ExpiresAt},
+		{"dpop_required", b.DPoPRequired, a.DPoPRequired},
+	} {
+		if !reflect.DeepEqual(f.old, f.new) {
+			middleware.SetAuditChange(ctx, f.name, f.old, f.new)
+		}
+	}
 }
 
 // POST /api/v1/admin/service-accounts
@@ -132,7 +163,11 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	caller := middleware.ClaimsFrom(r.Context())
-	sa, secret, err := h.svc.Create(r.Context(), req.Name, "", caller, req.Scopes, expiresAt)
+	createdBy := ""
+	if caller != nil {
+		createdBy = caller.UserID // empty for a service account
+	}
+	sa, secret, err := h.svc.Create(r.Context(), req.Name, createdBy, caller, req.Scopes, expiresAt, req.DPoPRequired)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrNameTaken):
@@ -145,6 +180,11 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "internal_error")
 		}
 		return
+	}
+
+	auditChanges(r.Context(), &ServiceAccount{}, sa)
+	if extras := middleware.AuditExtrasFrom(r.Context()); extras != nil {
+		extras.Set("client_id", sa.ClientID)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -177,7 +217,8 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	caller := middleware.ClaimsFrom(r.Context())
-	sa, err := h.svc.Update(r.Context(), id, req.Name, caller, req.Scopes, expiresAt, req.IsActive)
+	before, beforeErr := h.svc.Get(r.Context(), id)
+	sa, err := h.svc.Update(r.Context(), id, req.Name, caller, req.Scopes, expiresAt, req.IsActive, req.DPoPRequired)
 	if err != nil {
 		switch {
 		case errors.Is(err, ErrNameTaken):
@@ -193,6 +234,9 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	if beforeErr == nil {
+		auditChanges(r.Context(), before, sa)
+	}
 	h.hub.Broadcast()
 
 	w.Header().Set("Content-Type", "application/json")
@@ -202,6 +246,12 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/v1/admin/service-accounts/{id} — permanently removes the account
 func (h *Handler) Revoke(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	if before, err := h.svc.Get(r.Context(), id); err == nil {
+		// The row is gone afterwards, so the record keeps what it was.
+		if extras := middleware.AuditExtrasFrom(r.Context()); extras != nil {
+			extras.Set("deleted", map[string]any{"name": before.Name, "client_id": before.ClientID, "scopes": before.Scopes})
+		}
+	}
 	if err := h.svc.Revoke(r.Context(), id); err != nil {
 		if errors.Is(err, ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found")
@@ -222,6 +272,9 @@ func (h *Handler) SetStatus(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_request")
 		return
+	}
+	if before, err := h.svc.Get(r.Context(), id); err == nil {
+		middleware.SetAuditChange(r.Context(), "is_active", before.IsActive, req.IsActive)
 	}
 	if err := h.svc.SetActive(r.Context(), id, req.IsActive); err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -261,6 +314,7 @@ func (h *Handler) Events(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	middleware.KeepStreamOpen(w)
 	fmt.Fprintf(w, "data: connected\n\n")
 	flusher.Flush()
 
@@ -307,8 +361,23 @@ func queryInt(s string, def int) int {
 // POST /api/v1/admin/service-accounts/{id}/rotate
 func (h *Handler) RotateSecret(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	sa, secret, err := h.svc.RotateSecret(r.Context(), id)
+	// The body is optional.
+	var req struct {
+		RevokeOldSecret bool `json:"revoke_old_secret"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "invalid_request")
+		return
+	}
+	if extras := middleware.AuditExtrasFrom(r.Context()); extras != nil {
+		extras.Set("revoke_old_secret", req.RevokeOldSecret)
+	}
+	sa, secret, err := h.svc.RotateSecret(r.Context(), id, middleware.ClaimsFrom(r.Context()), req.RevokeOldSecret)
 	if err != nil {
+		if errors.Is(err, ErrForbiddenScope) {
+			writeError(w, http.StatusForbidden, "forbidden_scope")
+			return
+		}
 		if errors.Is(err, ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found")
 			return

@@ -34,14 +34,14 @@ It is **not** designed to protect against:
 
 **Refresh tokens** are 256-bit random opaques. Only their SHA-256 hash is stored in PostgreSQL. The server never holds the plaintext token after issuing it. On each use, the token is rotated atomically (`SELECT … FOR UPDATE`): the old hash is retained as a revoked row (`revoked_reason='rotation'`) and a new one issued. If a rotation-revoked hash is presented again, every session for that user is immediately revoked — this surfaces token theft. Tokens revoked for other reasons (logout, admin action, cleanup) simply fail on replay.
 
-**DPoP (RFC 9449)** binds an access token to a client-held asymmetric key. Clients prove possession of the private key on each request. A stolen DPoP-bound token is unusable without the corresponding key.
+**DPoP (RFC 9449)** binds a service-account token to a client-held asymmetric key. Clients prove possession of the private key on each request. A stolen DPoP-bound token is unusable without the corresponding key. Each proof names the access token it belongs to (`ath`) and works once; when Redis is down, repeats cannot be recognised and proofs are refused. An account with `dpop_required` gets no unbound tokens. Tokens of OIDC clients are plain bearer tokens; DPoP is not supported there.
 
 ### 2. Cookie Security
 
 | Cookie | Flags | Notes |
 |---|---|---|
 | `access_token` | `httpOnly`, `SameSite=Strict`, `Secure` (prod) | Not readable by JS; protects against XSS-based token theft |
-| `refresh_token` | `httpOnly`, `SameSite=Strict`, `Secure` (prod), `Path=/api/v1/auth/refresh` | Scoped to the refresh endpoint only; limits exposure surface |
+| `refresh_token` | `httpOnly`, `SameSite=Strict`, `Secure` (prod), `Path=/` | Also read by other endpoints to recognise the current session (session list, step-up MFA, CSRF check). Lives as long as the session (`session_absolute_timeout_seconds`) |
 | `csrf_token` | `SameSite=Strict`, `Secure` (prod) | Readable by JS; paired with `X-CSRF-Token` header for CSRF defense |
 
 The `Secure` flag is controlled by `COOKIES_SECURE` and must be `true` in any HTTPS deployment.
@@ -49,6 +49,8 @@ The `Secure` flag is controlled by `COOKIES_SECURE` and must be `true` in any HT
 ### 3. CSRF Protection
 
 ZeroTrust uses the **double-submit cookie** pattern: the browser reads the `csrf_token` cookie value and sends it back as `X-CSRF-Token` on every state-mutating request. The server compares the two. Because cookies are same-origin, a cross-site attacker cannot read the cookie value and therefore cannot forge the header.
+
+Only requests without session cookies skip the check: sign-in itself and API clients that authenticate with `Authorization: Bearer`. A Bearer header next to a session cookie does not, because the cookie decides who the caller is.
 
 CSRF failures are logged to the audit log as `auth.csrf.failure`.
 
@@ -62,24 +64,29 @@ Login, forgot-password, and registration endpoints are designed not to reveal wh
 
 ### 5. Progressive Lockout
 
-Failed login attempts are counted in Redis per email address, ignoring letter case and surrounding spaces like the account lookup does. The lockout schedule:
+Failed login attempts are counted in Redis twice, ignoring letter case and surrounding spaces in the email address like the account lookup does:
+
+- **per account and client address** (IPv6 by /64). Reaching `max_login_attempts` (default 5) locks the account for that address only, so somebody who keeps guessing does not lock the owner out elsewhere.
+- **per account over all addresses**. Reaching ten times `max_login_attempts` locks the account for everybody, which stops guessing that is spread over many addresses.
+
+The lockout schedule, counted from the threshold (attempt numbers for the per-address counter with the default of 5):
 
 | Failed attempts | Lockout duration |
 |---|---|
 | 1–4 | None |
-| 5 | 1 minute |
-| 6 | 5 minutes |
-| 7+ | 30 minutes |
+| 5–7 | 1 minute |
+| 8–10 | 5 minutes |
+| 11+ | 30 minutes |
 
-The `max_login_attempts` setting (default 5) configures the threshold before the first lockout. Lockout duration escalates on subsequent failures. Wrong second-factor codes (`/auth/mfa/challenge`, `/auth/mfa/enroll`) count like wrong passwords and answer `429 account_locked` once the threshold is reached. Counters are cleared only when the whole login succeeds: a correct password alone does not reset them while a second factor is pending.
+The per-address counter is forgotten one hour after its last failure, the account counter one hour after its first. A complete login clears the failures of its own address and leaves those of other addresses. An administrator's unlock clears all of them. Wrong second-factor codes (`/auth/mfa/challenge`, `/auth/mfa/enroll`) count like wrong passwords and answer `429 account_locked` once the threshold is reached. Counters are cleared only when the whole login succeeds: a correct password alone does not reset them while a second factor is pending.
 
 ### 6. Rate Limiting
 
-Sliding-window rate limits per source IP, stored in Redis. See the [API reference](api.md#rate-limits) for per-endpoint limits. The `Retry-After` header tells clients when they can retry.
+Fixed-window rate limits per source IP, counted in Redis: the window starts with the first request and is not extended by later ones. See the [API reference](api.md#rate-limits) for per-endpoint limits. The `Retry-After` header tells clients when they can retry.
 
-Rate limiting deliberately fails open when Redis is unavailable: availability is preferred over enforcement during an outage. Each occurrence is logged and counted in the `zerotrust_ratelimit_fail_opens_total` counter on `/metrics`, so a silently disabled limiter cannot go unnoticed.
+Rate limiting deliberately fails open when Redis is unavailable: availability is preferred over enforcement during an outage. Each occurrence is logged and counted in the `zerotrust_ratelimit_fail_opens_total` counter on [`/metrics`](api.md#get-metrics), so a silently disabled limiter cannot go unnoticed.
 
-Trusted proxy IPs (configured via `TRUSTED_PROXIES`) are trusted for `X-Forwarded-For` extraction so that the real client IP — not the proxy IP — is used for rate limiting.
+Trusted proxy IPs (configured via `TRUSTED_PROXIES`) are trusted for `X-Real-IP` extraction so that the real client IP — not the proxy IP — is used for rate limiting.
 
 ### 7. Risk-Based Adaptive Authentication
 
@@ -124,6 +131,8 @@ Sessions have two independent timeouts enforced at the refresh endpoint:
 - **Idle timeout**: if `last_used_at` is older than the idle threshold, the session is considered expired.
 - **Absolute timeout**: if `expires_at` is in the past, the session is expired regardless of activity.
 
+A refresh keeps the time of the sign-in (`authenticated_at`). OIDC clients receive it as `auth_time`, and `max_age` is measured against it.
+
 Admin users have a shorter idle timeout by default (`session_idle_timeout_seconds_admin`, default 3 min) than regular users (`session_idle_timeout_seconds`, default 5 min). Both are configurable in system settings.
 
 The frontend polls `GET /api/v1/session/policy` to learn the idle timeout and implements a client-side countdown. When the user is inactive, the browser refreshes the token to reset the idle clock. When the idle threshold is reached on the client side, the session is revoked via logout.
@@ -159,13 +168,15 @@ Admin users hold all permissions. Custom roles can be created with granular perm
 
 ### 12. IP and Country Allowlisting
 
-When `ip_allowlist` (CIDR list) or `country_allowlist` (two-letter country code list) are configured in system settings, logins from IPs or countries not on the list are rejected with `ip_blocked` or `country_blocked` before password verification. This does not prevent enumeration via timing because it fires before bcrypt, but the error code is intentionally distinct so admins can tune allowlists without confusion.
+When `ip_allowlist` (CIDR list) or `country_allowlist` (two-letter country code list) are configured in system settings, logins from IPs or countries not on the list are rejected with `ip_not_allowed` or `country_not_allowed` before password verification. This does not prevent enumeration via timing because it fires before bcrypt, but the error code is intentionally distinct so admins can tune allowlists without confusion.
+
+A client address that cannot be read is refused by both lists. An address without a known country, private addresses, and the networks in `INTERNAL_NETWORKS` pass the country list. If the settings cannot be read, the last known lists stay in force; the server does not start without having read them once. When a trusted proxy sends an `X-Real-IP` that is not an IP address, the request is answered with `400 invalid_client_address`.
 
 The same lists apply to authenticated requests, to service accounts asking for a token, and to the OIDC authorize and consent steps.
 
 ### 13. Device Trust
 
-When `device_trust_enabled = true`, the server validates the client's reported OS, OS version, and browser against a configurable policy. Failures return `device_blocked`. See [settings reference](settings.md#device-trust) for all policy knobs.
+When `device_trust_enabled = true`, the server validates the client's reported OS, OS version, and browser against a configurable policy. Failures return `device_not_allowed`. See [settings reference](settings.md#device-trust) for all policy knobs.
 
 `GET /oauth2/authorize` is a plain page navigation that carries no device details, so it checks the account, IP and country only. The consent call that follows, and which actually grants access, applies the device policy too.
 
@@ -175,7 +186,7 @@ Access tokens issued to OIDC clients live one hour. `/oauth2/userinfo` and `/oau
 
 ### 14. Audit Log
 
-Every security-relevant event is written to `audit_logs` with user ID, action, resource, IP address, user agent, and a metadata JSONB blob. The audit log is append-only from the application's perspective (no update or delete endpoints). Entries can be exported as CSV.
+Every security-relevant event is written to `audit_logs` with user ID, action, resource, IP address, user agent, and a metadata JSONB blob. Changes to roles, user status, settings and service accounts record the old and the new value; a bulk status change records the user IDs and the new status. Webhook addresses are shortened to the host name because they often contain a token. The audit log is append-only from the application's perspective (no update or delete endpoints). Entries can be exported as CSV.
 
 Webhook delivery allows real-time forwarding of audit events to a SIEM or alerting system.
 

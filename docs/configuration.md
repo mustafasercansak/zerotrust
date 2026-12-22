@@ -16,7 +16,8 @@ Variables marked **required** will cause the server to refuse to start if absent
 | `TLS_ENABLED` | `false` | Set to `true` to enable TLS on the backend directly. In the production Docker Compose setup, TLS is terminated by nginx and this remains `false`. Setting this to `true` also enables `Strict-Transport-Security` in the security headers middleware. |
 | `COOKIES_SECURE` | `false` | Sets the `Secure` flag on all auth cookies. Must be `true` in production (requires HTTPS). |
 | `CORS_ALLOWED_ORIGINS` | `http://localhost:3000` | Comma-separated list of allowed CORS origins. Wildcards (`*`) are rejected at startup because credentials are enabled — list exact origins. Example: `https://app.example.com,https://admin.example.com` |
-| `TRUSTED_PROXIES` | _(empty)_ | Comma-separated CIDR list of trusted reverse proxies. When set, `X-Forwarded-For` and `X-Real-IP` headers from these CIDRs are trusted for client IP extraction. Example: `192.168.200.2/32` |
+| `TRUSTED_PROXIES` | _(empty)_ | Comma-separated CIDR list of trusted reverse proxies. When set, the `X-Real-IP` header from these CIDRs is trusted for client IP extraction; a value that is not an IP address is refused with `400`. `X-Forwarded-For` is not read. Example: `192.168.200.2/32` |
+| `INTERNAL_NETWORKS` | _(empty)_ | Comma-separated CIDR list of the organization's own networks whose addresses are not private ones (RFC 1918). They are treated like private addresses: they pass `country_allowlist`, have no GeoIP location, and webhooks cannot reach them. An entry that is not a CIDR stops the start. Example: `198.51.100.0/24` |
 | `PUBLIC_APP_URL` | `http://localhost:3000` | Public URL of the frontend. Used in password reset email links and OIDC redirect validation. |
 
 ---
@@ -81,7 +82,7 @@ When TLS is enabled, the server offers the hybrid post-quantum key exchange **X2
 
 | Variable | Default | Required | Description |
 |---|---|---|---|
-| `MFA_ENABLED` | `false` | No | Set to `true` to enable TOTP multi-factor authentication. |
+| `MFA_ENABLED` | `false` | Must be `true` unless `DEV_MODE=true` | Enables TOTP multi-factor authentication. Administrators confirm changes with a second factor, so the server refuses to start in production without it. |
 | `MFA_ENCRYPTION_KEY` | _(empty)_ | If `MFA_ENABLED=true` | 64 hex characters (32 bytes) used for AES-256-GCM encryption of TOTP secrets at rest. Generate with `openssl rand -hex 32`. |
 | `MFA_ENCRYPTION_KEY_PREVIOUS` | _(empty)_ | No | Optional previous 64-hex-char key, tried only when decrypting with `MFA_ENCRYPTION_KEY` fails. Set this to the old key during a rotation so existing TOTP secrets stay readable; new secrets are always encrypted with the primary key. Remove it once all users have re-enrolled (or re-encrypted) their secrets. |
 
@@ -93,7 +94,7 @@ When `MFA_ENABLED=false`, the `MFA_ENCRYPTION_KEY` and `MFA_ENCRYPTION_KEY_PREVI
 
 | Variable | Default | Required | Description |
 |---|---|---|---|
-| `SMTP_HOST` | _(empty)_ | Unless `DEV_MODE=true` | SMTP server hostname. The server refuses to start with no `SMTP_HOST` unless `DEV_MODE=true`, in which case outgoing emails (including password-reset links) are written to stdout as structured log lines (`LogMailer`) instead of delivered — the log line never includes the reset URL/token, only the recipient. |
+| `SMTP_HOST` | _(empty)_ | Unless `DEV_MODE=true` | SMTP server hostname. The server refuses to start with no `SMTP_HOST` unless `DEV_MODE=true`, in which case no email is sent. The log then says that one was due and to whom (`LogMailer`), never the reset link itself. |
 | `SMTP_PORT` | `587` | No | SMTP port. `587` uses STARTTLS. |
 | `SMTP_FROM` | `noreply@localhost` | No | Sender address for all outgoing emails. |
 | `SMTP_USER` | _(empty)_ | No | SMTP authentication username. |
@@ -109,7 +110,7 @@ Emails (both security alerts and password resets) are sent asynchronously throug
 
 | Variable | Default | Description |
 |---|---|---|
-| `DEV_MODE` | `false` | Relaxes production-only startup guards for local development: allows booting with `DATABASE_URL`/`REDIS_PASSWORD` unset (falling back to the published local-dev defaults) and `SMTP_HOST` unset (password-reset links are logged instead of emailed), and permits plaintext SMTP delivery when a configured server offers no STARTTLS. **Never set this to `true` outside local development** — the base `infra/docker-compose.yml` sets it to `true` by default. `infra/docker-compose.prod.yml` (`make up-prod`) fixes it to `false`, whatever `infra/.env` says, so a production start needs real `DATABASE_URL`/`REDIS_PASSWORD`/`SMTP_*` values. Set it to `false` yourself in any other non-local deployment. |
+| `DEV_MODE` | `false` | Relaxes production-only startup guards for local development: allows booting with `DATABASE_URL`/`REDIS_PASSWORD` unset (falling back to the published local-dev defaults) and `SMTP_HOST` unset (emails are not sent) and `MFA_ENABLED=false`, and permits plaintext SMTP delivery when a configured server offers no STARTTLS. **Never set this to `true` outside local development** — the base `infra/docker-compose.yml` sets it to `true` by default. `infra/docker-compose.prod.yml` (`make up-prod`) fixes it to `false`, whatever `infra/.env` says, so a production start needs real `DATABASE_URL`/`REDIS_PASSWORD`/`SMTP_*`/`MFA_ENCRYPTION_KEY` values. Set it to `false` yourself in any other non-local deployment. |
 
 ---
 
@@ -145,6 +146,15 @@ The allowed origins for WebAuthn ceremonies are derived from `CORS_ALLOWED_ORIGI
 | Variable | Default | Description |
 |---|---|---|
 | `DPOP_EXPECTED_ORIGIN` | _(empty)_ | When set, enables `htu` host binding in DPoP proof validation. Set to the external API origin (e.g., `https://api.example.com`). When empty, host binding is not enforced. |
+
+---
+
+## Monitoring and Outbound Checks
+
+| Variable | Default | Description |
+|---|---|---|
+| `METRICS_TOKEN` | _(empty)_ | Bearer token a scraper must send to read `/metrics`. While it is empty the endpoint answers `404`, except with `DEV_MODE=true`. |
+| `PWNED_PASSWORD_CHECK` | `true` | Checks new passwords against HaveIBeenPwned; only the first five characters of the SHA-1 hash leave the server. Set it to `false` in networks without internet access, where every check would wait 1.5 seconds and then be skipped. |
 
 ---
 

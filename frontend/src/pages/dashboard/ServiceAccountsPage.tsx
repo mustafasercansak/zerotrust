@@ -153,6 +153,10 @@ export default function ServiceAccountsPage() {
   const [tokenLoading, setTokenLoading] = useState(false);
   const [probeLoading, setProbeLoading] = useState(false);
   const [, setRefresh] = useState(0);
+  const [rotating, setRotating] = useState<ServiceAccount | null>(null);
+  const [revokeOldSecret, setRevokeOldSecret] = useState(false);
+  const [dpopRequired, setDpopRequired] = useState(false);
+  const [editDpopRequired, setEditDpopRequired] = useState(false);
 
   const fetcher = useCallback((p: PageParams) => api.admin.listServiceAccounts(p), []);
 
@@ -223,7 +227,7 @@ export default function ServiceAccountsPage() {
             </IconButton>
           </Tooltip>
           <Tooltip title={t("rotate")}>
-            <IconButton size="small" onClick={() => handleRotate(row)}>
+            <IconButton size="small" onClick={() => openRotate(row)}>
               <Key fontSize="small" />
             </IconButton>
           </Tooltip>
@@ -262,20 +266,26 @@ export default function ServiceAccountsPage() {
     }
   }
 
-  async function handleRotate(sa: ServiceAccount) {
-    if (!confirm(t("rotateConfirm", { name: sa.name }))) return;
+  function openRotate(sa: ServiceAccount) {
+    setRevokeOldSecret(false);
+    setRotating(sa);
+  }
+
+  async function handleRotate(sa: ServiceAccount, revokeOld: boolean) {
+    setRotating(null);
     try {
-      const rotated = await runWithStepUp(() => api.admin.rotateServiceAccountSecret(sa.id), "service_account_secret_rotate");
+      const rotated = await runWithStepUp(() => api.admin.rotateServiceAccountSecret(sa.id, revokeOld), "service_account_secret_rotate");
       setNewSecret(rotated);
       setRefresh((n) => n + 1);
     } catch (err) {
       if (err instanceof ApiError && err.message === "mfa_required") {
         return;
       }
-      toast.error(t("errors.internal_error"));
+      const forbidden = err instanceof ApiError && err.message === "forbidden_scope";
+      toast.error(t(forbidden ? "errors.forbidden_scope" : "errors.internal_error"));
     }
   }
-  function reset() { setName(""); setSelectedScopes([]); setExpiresAt(""); }
+  function reset() { setName(""); setSelectedScopes([]); setExpiresAt(""); setDpopRequired(false); }
 
   function toggleScope(scope: string) {
     setSelectedScopes((prev) => prev.includes(scope) ? prev.filter((s) => s !== scope) : [...prev, scope]);
@@ -291,6 +301,7 @@ export default function ServiceAccountsPage() {
     setEditScopes(sa.scopes);
     setEditExpiresAt(sa.expires_at ? sa.expires_at.slice(0, 10) : "");
     setEditActive(sa.is_active);
+    setEditDpopRequired(sa.dpop_required);
   }
 
   function openTest(sa: ServiceAccount) {
@@ -307,7 +318,7 @@ export default function ServiceAccountsPage() {
     if (!name.trim()) return;
     setCreating(true);
     try {
-      const run = () => api.admin.createServiceAccount({ name: name.trim(), scopes: selectedScopes, expires_at: expiresAt || undefined });
+      const run = () => api.admin.createServiceAccount({ name: name.trim(), scopes: selectedScopes, expires_at: expiresAt || undefined, dpop_required: dpopRequired });
       const created = await runWithStepUp(run, "service_account_create");
       setNewSecret(created);
       setShowCreate(false);
@@ -331,6 +342,7 @@ export default function ServiceAccountsPage() {
         scopes: editScopes,
         expires_at: editExpiresAt || null,
         is_active: editActive,
+        dpop_required: editDpopRequired,
       });
       await runWithStepUp(run, "service_account_update");
       setEditing(null);
@@ -412,6 +424,10 @@ export default function ServiceAccountsPage() {
             <TextField label={`${t("expiresAt")} (${t("noExpiry")})`} type="date" value={expiresAt}
               onChange={(e) => setExpiresAt(e.target.value)}
               slotProps={{ inputLabel: { shrink: true }, htmlInput: { min: minDate } }} />
+            <FormControlLabel
+              control={<Switch checked={dpopRequired} onChange={(e) => setDpopRequired(e.target.checked)} />}
+              label={t("dpopRequired")}
+            />
           </DialogContent>
           <DialogActions sx={{ px: 3, pb: 3 }}>
             <Button onClick={() => setShowCreate(false)}>{tCommon("cancel")}</Button>
@@ -448,6 +464,10 @@ export default function ServiceAccountsPage() {
             <TextField label={`${t("expiresAt")} (${t("noExpiry")})`} type="date" value={editExpiresAt}
               onChange={(e) => setEditExpiresAt(e.target.value)}
               slotProps={{ inputLabel: { shrink: true }, htmlInput: { min: editMinDate } }} />
+            <FormControlLabel
+              control={<Switch checked={editDpopRequired} onChange={(e) => setEditDpopRequired(e.target.checked)} />}
+              label={t("dpopRequired")}
+            />
           </DialogContent>
           <DialogActions sx={{ px: 3, pb: 3 }}>
             <Button onClick={() => setEditing(null)}>{tCommon("cancel")}</Button>
@@ -581,6 +601,21 @@ export default function ServiceAccountsPage() {
         </DialogContent>
         <DialogActions sx={{ px: 3, pb: 3 }}>
           <Button onClick={() => setTesting(null)}>{t("done")}</Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog open={!!rotating} onClose={() => setRotating(null)} fullWidth maxWidth="sm">
+        <DialogTitle sx={{ fontWeight: 750 }}>{t("rotate")}</DialogTitle>
+        <DialogContent sx={{ display: "grid", gap: 2 }}>
+          <DialogContentText>{t("rotateConfirm", { name: rotating?.name ?? "" })}</DialogContentText>
+          <FormControlLabel
+            control={<Switch checked={revokeOldSecret} onChange={(e) => setRevokeOldSecret(e.target.checked)} />}
+            label={t("rotateRevokeOld")}
+          />
+        </DialogContent>
+        <DialogActions sx={{ px: 3, pb: 3 }}>
+          <Button onClick={() => setRotating(null)}>{tCommon("cancel")}</Button>
+          <Button variant="contained" onClick={() => rotating && handleRotate(rotating, revokeOldSecret)}>{t("rotateSubmit")}</Button>
         </DialogActions>
       </Dialog>
 

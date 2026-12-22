@@ -23,6 +23,9 @@ type AuthCodeSession struct {
 	CodeChallengeMethod string    `json:"code_challenge_method,omitempty"`
 	Nonce               string    `json:"nonce,omitempty"`
 	AuthTime            time.Time `json:"auth_time"`
+	// IssuedAt is when the code was created; a sign-out everywhere after it
+	// makes the code worthless.
+	IssuedAt time.Time `json:"issued_at"`
 }
 
 type AuthCodeStore struct {
@@ -63,4 +66,12 @@ func (s *AuthCodeStore) GetAndConsume(ctx context.Context, code string) (*AuthCo
 	}
 
 	return &session, nil
+}
+
+// issuedAt falls back to the sign-in time for codes saved before IssuedAt existed.
+func (s *AuthCodeSession) issuedAt() time.Time {
+	if s.IssuedAt.IsZero() {
+		return s.AuthTime
+	}
+	return s.IssuedAt
 }

@@ -14,14 +14,16 @@ var ErrUnknownScope = errors.New("unknown_scope")
 var ErrForbiddenScope = errors.New("forbidden_scope")
 
 type serviceAccountRepository interface {
-	Create(ctx context.Context, name, createdBy string, scopes []string, expiresAt *time.Time) (*ServiceAccount, string, error)
-	Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool) (*ServiceAccount, error)
+	Create(ctx context.Context, name, createdBy string, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error)
+	Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error)
+	Get(ctx context.Context, id string) (*ServiceAccount, error)
 	FindByClientID(ctx context.Context, clientID string) (*ServiceAccount, error)
 	List(ctx context.Context, p ListParams) (ListResult, error)
 	Revoke(ctx context.Context, id string) error
 	SetActive(ctx context.Context, id string, active bool) error
 	CheckSecret(hash, secret string) bool
-	RotateSecret(ctx context.Context, id string) (*ServiceAccount, string, error)
+	RotateSecret(ctx context.Context, id string, revokeOld bool) (*ServiceAccount, string, error)
+	Scopes(ctx context.Context, id string) ([]string, error)
 }
 
 type Service struct {
@@ -38,18 +40,18 @@ func NewService(repo *Repository) *Service {
 // Create creates a new service account and returns it along with the plaintext secret.
 // The secret is shown only once — store it immediately.
 // Each requested scope must exist in the permissions table, and the caller must hold it.
-func (s *Service) Create(ctx context.Context, name, createdBy string, caller *auth.Claims, scopes []string, expiresAt *time.Time) (*ServiceAccount, string, error) {
+func (s *Service) Create(ctx context.Context, name, createdBy string, caller *auth.Claims, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error) {
 	if err := s.validateScopes(ctx, caller, scopes); err != nil {
 		return nil, "", err
 	}
-	return s.repo.Create(ctx, name, createdBy, scopes, expiresAt)
+	return s.repo.Create(ctx, name, createdBy, scopes, expiresAt, dpopRequired)
 }
 
-func (s *Service) Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool) (*ServiceAccount, error) {
+func (s *Service) Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error) {
 	if err := s.validateScopes(ctx, caller, scopes); err != nil {
 		return nil, err
 	}
-	return s.repo.Update(ctx, id, name, scopes, expiresAt, active)
+	return s.repo.Update(ctx, id, name, scopes, expiresAt, active, dpopRequired)
 }
 
 func (s *Service) validateScopes(ctx context.Context, caller *auth.Claims, scopes []string) error {
@@ -62,16 +64,21 @@ func (s *Service) validateScopes(ctx context.Context, caller *auth.Claims, scope
 			if !known[scope] {
 				return fmt.Errorf("%w: %q", ErrUnknownScope, scope)
 			}
-			parts := strings.SplitN(scope, ":", 2)
-			if caller == nil || len(parts) != 2 {
-				return fmt.Errorf("%w: %q", ErrForbiddenScope, scope)
-			}
-			if !caller.HasPermission(parts[0], parts[1]) {
+			if !callerHolds(caller, scope) {
 				return fmt.Errorf("%w: %q", ErrForbiddenScope, scope)
 			}
 		}
 	}
 	return nil
+}
+
+func callerHolds(caller *auth.Claims, scope string) bool {
+	resource, action, ok := strings.Cut(scope, ":")
+	return ok && caller != nil && caller.HasPermission(resource, action)
+}
+
+func (s *Service) Get(ctx context.Context, id string) (*ServiceAccount, error) {
+	return s.repo.Get(ctx, id)
 }
 
 func (s *Service) FindByClientID(ctx context.Context, clientID string) (*ServiceAccount, error) {
@@ -94,6 +101,18 @@ func (s *Service) CheckSecret(hash, secret string) bool {
 	return s.repo.CheckSecret(hash, secret)
 }
 
-func (s *Service) RotateSecret(ctx context.Context, id string) (*ServiceAccount, string, error) {
-	return s.repo.RotateSecret(ctx, id)
+// RotateSecret issues a new secret. Whoever reads it can do everything the
+// account can, so the caller must hold all of its scopes, as for creating one.
+// The old secret keeps working for one hour unless revokeOld is set.
+func (s *Service) RotateSecret(ctx context.Context, id string, caller *auth.Claims, revokeOld bool) (*ServiceAccount, string, error) {
+	scopes, err := s.repo.Scopes(ctx, id)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, scope := range scopes {
+		if !callerHolds(caller, scope) {
+			return nil, "", fmt.Errorf("%w: %q", ErrForbiddenScope, scope)
+		}
+	}
+	return s.repo.RotateSecret(ctx, id, revokeOld)
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -59,6 +60,9 @@ func TestToken_AcceptsFreshDPoPProof(t *testing.T) {
 
 	if rr.Code != http.StatusOK {
 		t.Fatalf("expected 200 for fresh DPoP proof, got %d (%s)", rr.Code, rr.Body.String())
+	}
+	if !strings.Contains(rr.Body.String(), `"token_type":"DPoP"`) {
+		t.Errorf("a bound token must be announced as DPoP: %s", rr.Body.String())
 	}
 	if len(svc.dpopJTIs) != 1 {
 		t.Fatalf("expected ConsumeDPoPProof to be called once, got %d", len(svc.dpopJTIs))

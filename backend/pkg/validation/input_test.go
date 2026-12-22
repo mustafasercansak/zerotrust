@@ -66,10 +66,10 @@ func TestPassword(t *testing.T) {
 
 func TestPasswordWithComplexity(t *testing.T) {
 	// low
-	if err := validation.PasswordWithComplexity("12345", "low"); err != validation.ErrPasswordTooShort6 {
+	if err := validation.PasswordWithComplexity("1234567", "low"); err != validation.ErrPasswordTooShort {
 		t.Errorf("low complexity expected too short")
 	}
-	if err := validation.PasswordWithComplexity("123456", "low"); err != nil {
+	if err := validation.PasswordWithComplexity("12345678", "low"); err != nil {
 		t.Errorf("low complexity expected ok")
 	}
 	if err := validation.PasswordWithComplexity("PwnedPass1!", "low"); err != validation.ErrPasswordCompromised {

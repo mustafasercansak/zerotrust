@@ -154,10 +154,10 @@ GitHub Actions (`.github/workflows/ci.yml`) on pushes/PRs to `main`/`master`: ba
 - **Never commit secrets:** `infra/.env`, `infra/.env.admin`, `secrets/`, TLS certs, private keys. Double-check before committing; regenerate anything ever exposed.
 - Production requires HTTPS with `COOKIES_SECURE=true`; `PUBLIC_APP_URL` must be a trusted origin (reset links are built from config, never request headers).
 - Access-token TTL is hard-locked to 1 minute — do not make it configurable.
-- MFA is fail-closed: disabled unless `MFA_ENABLED=true` with a valid 64-hex-char `MFA_ENCRYPTION_KEY` (AES-256-GCM); step-up protected admin actions fail closed while MFA is disabled.
+- MFA is fail-closed: required outside `DEV_MODE`, otherwise disabled unless `MFA_ENABLED=true` with a valid 64-hex-char `MFA_ENCRYPTION_KEY` (AES-256-GCM); step-up protected admin actions fail closed while MFA is disabled.
 - Destructive admin operations (role/status changes, session revocation, service-account and OIDC-client management) require a recent step-up MFA proof (Redis marker, 10-minute window).
 - Passwords and service-account secrets use bcrypt cost 12; refresh tokens are stored only as SHA-256 hashes; token-reuse detection revokes all user sessions on suspected theft.
-- Rate limiting (sliding window per IP, Redis-backed): login 10/min, OIDC sensitive endpoints 30/min, userinfo 100/min, global 300/min. Keep this in mind in tests (e2e uses saved auth state for this reason).
+- Rate limiting (fixed window per IP, Redis-backed): login 10/min, OIDC sensitive endpoints 30/min, userinfo 100/min, global 300/min. Keep this in mind in tests (e2e uses saved auth state for this reason).
 - When OpenBao/Vault (`BAO_*`/`VAULT_*` vars) is configured, selected PII fields are encrypted via the transit engine; replacing the transit key makes existing ciphertext undecryptable.
 - Report vulnerabilities per `SECURITY.md`, not via public issues.
 

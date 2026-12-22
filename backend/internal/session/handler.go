@@ -115,6 +115,7 @@ func (h *Handler) Events(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Connection", "keep-alive")
 	w.Header().Set("X-Accel-Buffering", "no")
 
+	authmw.KeepStreamOpen(w)
 	fmt.Fprintf(w, "data: connected\n\n")
 	flusher.Flush()
 

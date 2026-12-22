@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"math"
 	"math/big"
+	"net"
 	"strings"
 	"time"
 
@@ -38,7 +39,7 @@ const fallbackDummyPasswordHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGx
 const dummyServiceSecretHash = "$2a$12$QbPzcbTE5yo86vlcfvquP.wcRQoT5tfJeO11geM4Ucm.u6oMmD42G"
 
 func mustDummyHash() string {
-	h, err := bcrypt.GenerateFromPassword([]byte("constant-time-login-comparison-placeholder"), bcrypt.DefaultCost)
+	h, err := bcrypt.GenerateFromPassword([]byte("constant-time-login-comparison-placeholder"), user.PasswordHashCost)
 	if err != nil {
 		// Avoid crashing the service at startup; keep constant-time behavior with a valid fallback hash.
 		slog.Error("auth: failed to generate dummy bcrypt hash, using fallback", "error", err)
@@ -90,8 +91,9 @@ type SessionStore interface {
 	RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error
 	// RotateSession revokes the old session and atomically creates a new one.
 	// generate is called under a row lock with the owning userID, the old
-	// session's last-active timestamp and its fixed absolute expiry.
-	RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error
+	// session's last-active timestamp, its fixed absolute expiry and the time the
+	// user signed in; the new session keeps the last two.
+	RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error
 	Revoke(ctx context.Context, hash string) error
 	// EvictExcessSessions keeps the `keep` most-recently-active sessions and
 	// revokes the rest. Call with keep = maxAllowed-1 before creating a new
@@ -116,6 +118,7 @@ type ServiceAccountRecord struct {
 	IsActive            bool
 	Scopes              []string
 	ExpiresAt           *time.Time
+	DPoPRequired        bool
 }
 
 // ServiceAccountStore abstracts service account lookups for the auth service.
@@ -173,7 +176,12 @@ var (
 	ErrInactiveUser             = errors.New("user_inactive")
 	// ErrDPoPReplay is returned when a DPoP proof's jti has already been used
 	// within the replay window. (ISSUE_LIST #35)
-	ErrDPoPReplay      = errors.New("dpop_proof_replay")
+	ErrDPoPReplay = errors.New("dpop_proof_replay")
+	// ErrDPoPUnavailable is returned when the replay check cannot be made.
+	ErrDPoPUnavailable = errors.New("dpop_unavailable")
+	// ErrDPoPRequired is returned when a service account that must use DPoP asks
+	// for a token without a proof.
+	ErrDPoPRequired    = errors.New("dpop_proof_required")
 	ErrHighRiskBlocked = errors.New("high_risk_blocked")
 )
 
@@ -267,7 +275,7 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 		}
 	}
 
-	if err := s.checkLockout(ctx, email); err != nil {
+	if err := s.checkLockout(ctx, email, ip); err != nil {
 		return nil, err
 	}
 
@@ -290,6 +298,8 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 		s.recordFailedAttempt(ctx, email, ip)
 		return nil, ErrInvalidCredentials
 	}
+
+	s.upgradePasswordHash(ctx, u, password)
 
 	// Risk score calculation
 	riskScore, anomalyType, anomalyDetails := s.calculateRiskScore(ctx, u.ID, u.Email, ip, ua, deviceInfo)
@@ -387,7 +397,7 @@ func (s *Service) Login(ctx context.Context, email, password, ip, ua string, dev
 	// Every factor passed. When a second factor is pending the counters stay:
 	// otherwise the password alone would reset them and wrong codes would never
 	// add up to a lockout.
-	s.clearFailedAttempts(ctx, email)
+	s.clearFailedAttempts(ctx, email, ip)
 
 	pair, err := s.completeLogin(ctx, u, ip, ua, deviceInfo, riskScore > 0)
 	if err != nil {
@@ -770,7 +780,7 @@ func (s *Service) MFAEnroll(ctx context.Context, pendingToken, emailCode string)
 	if err != nil || !u.IsActive {
 		return nil, ErrInvalidCredentials
 	}
-	if err := s.checkLockout(ctx, u.Email); err != nil {
+	if err := s.checkLockout(ctx, u.Email, p.IP); err != nil {
 		return nil, err
 	}
 	got := enrollmentCodeHash(pendingToken, strings.TrimSpace(emailCode))
@@ -790,6 +800,32 @@ func (s *Service) MFAEnroll(ctx context.Context, pendingToken, emailCode string)
 		return nil, err
 	}
 	return &MFAEnrollment{Secret: secret, URL: url, RecoveryCodes: recoveryCodes}, nil
+}
+
+// passwordUpdater is implemented by *user.Service.
+type passwordUpdater interface {
+	UpdatePassword(ctx context.Context, userID, passwordHash string) error
+}
+
+// upgradePasswordHash stores a hash made at a lower cost again at the current
+// one. Such hashes are weaker, and they answer faster than the dummy hash, which
+// would show that the account exists. A failure does not stop the login.
+func (s *Service) upgradePasswordHash(ctx context.Context, u *user.User, password string) {
+	cost, err := bcrypt.Cost([]byte(u.PasswordHash))
+	if err != nil || cost >= user.PasswordHashCost {
+		return
+	}
+	store, ok := s.users.(passwordUpdater)
+	if !ok {
+		return
+	}
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), user.PasswordHashCost)
+	if err == nil {
+		err = store.UpdatePassword(ctx, u.ID, string(hash))
+	}
+	if err != nil {
+		slog.Warn("password hash not upgraded", "user_id", u.ID, "error", err)
+	}
 }
 
 // MFAChallenge completes a login that required a second factor.
@@ -818,7 +854,7 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 		return nil, ErrInvalidCredentials
 	}
 	// Several pending logins can be collected before the first wrong code.
-	if err := s.checkLockout(ctx, u.Email); err != nil {
+	if err := s.checkLockout(ctx, u.Email, m.IP); err != nil {
 		return nil, err
 	}
 
@@ -832,7 +868,7 @@ func (s *Service) MFAChallenge(ctx context.Context, pendingToken, totpCode strin
 		s.recordFailedAttempt(ctx, u.Email, m.IP)
 		return nil, ErrInvalidCredentials
 	}
-	s.clearFailedAttempts(ctx, u.Email)
+	s.clearFailedAttempts(ctx, u.Email, m.IP)
 
 	return s.completeLogin(ctx, u, m.IP, m.UA, m.DeviceInfo, false)
 }
@@ -882,7 +918,7 @@ func (s *Service) WebAuthnLoginFinish(ctx context.Context, pendingToken string, 
 	if err != nil || !u.IsActive {
 		return nil, ErrInvalidCredentials
 	}
-	s.clearFailedAttempts(ctx, u.Email)
+	s.clearFailedAttempts(ctx, u.Email, m.IP)
 	return s.completeLogin(ctx, u, m.IP, m.UA, m.DeviceInfo, false)
 }
 
@@ -969,7 +1005,8 @@ func (s *Service) completeLogin(ctx context.Context, u *user.User, ip, ua string
 	if err := s.sessions.EvictExcessSessions(ctx, u.ID, maxSessionsPerUser-1); err != nil {
 		slog.Error("failed to evict excess sessions on login", "user_id", u.ID, "error", err)
 	}
-	if err := s.sessions.Create(ctx, u.ID, hashToken(pair.RefreshToken), ip, ua, deviceInfo, time.Now().Add(s.sessionAbsoluteTimeout(ctx))); err != nil {
+	pair.SessionExpiresAt = time.Now().Add(s.sessionAbsoluteTimeout(ctx))
+	if err := s.sessions.Create(ctx, u.ID, hashToken(pair.RefreshToken), ip, ua, deviceInfo, pair.SessionExpiresAt); err != nil {
 		return nil, err
 	}
 	if !skipLoginAlert && s.mailer != nil && u.NotifySecurityEmails {
@@ -997,7 +1034,7 @@ func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string
 
 	tokenHash := hashToken(refreshToken)
 	err := s.sessions.RotateSession(ctx, tokenHash,
-		func(userID string, lastActiveAt, currentExpiresAt time.Time) (string, string, string, map[string]string, time.Time, error) {
+		func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (string, string, string, map[string]string, time.Time, error) {
 			u, err := s.users.FindByID(ctx, userID)
 			if err != nil || !u.IsActive {
 				return "", "", "", nil, time.Time{}, ErrInvalidToken
@@ -1019,10 +1056,11 @@ func (s *Service) RefreshTokens(ctx context.Context, refreshToken, ip, ua string
 				slog.Error("failed to load permissions", "user_id", u.ID, "error", err)
 			}
 
-			p, err := GenerateTokenPair(s.ks, u.ID, u.Email, u.Locale, u.Roles, perms, AccessTTL)
+			p, err := generateTokenPair(s.ks, u.ID, u.Email, u.Locale, u.Roles, perms, AccessTTL, authenticatedAt)
 			if err != nil {
 				return "", "", "", nil, time.Time{}, err
 			}
+			p.SessionExpiresAt = currentExpiresAt
 			pair = p
 			rotatedUserID = userID
 			// Keep the original absolute expiry fixed for the session chain.
@@ -1088,6 +1126,9 @@ func (s *Service) ClientCredentials(ctx context.Context, clientID, secret, dpopJ
 	if !sa.IsActive || (sa.ExpiresAt != nil && time.Now().After(*sa.ExpiresAt)) {
 		return nil, ErrInactiveUser
 	}
+	if sa.DPoPRequired && dpopJKT == "" {
+		return nil, ErrDPoPRequired
+	}
 	return GenerateServiceToken(s.ks, clientID, sa.Name, sa.Scopes, serviceTokenTTL, dpopJKT)
 }
 
@@ -1118,15 +1159,17 @@ func (s *Service) Logout(ctx context.Context, refreshToken, accessToken string) 
 
 // ConsumeDPoPProof records a DPoP proof's jti and rejects it if the same jti
 // has already been seen within the replay window, returning ErrDPoPReplay.
-// A nil Redis client (or empty jti) disables the check. Redis errors fail open
-// to preserve availability, consistent with IsRevoked. (ISSUE_LIST #35)
+// Without Redis a replay cannot be told from a first use, so the proof is refused
+// with ErrDPoPUnavailable: DPoP-bound tokens promise that a captured request is
+// useless. (ISSUE_LIST #35)
 func (s *Service) ConsumeDPoPProof(ctx context.Context, jti string) error {
-	if s.rdb == nil || jti == "" {
-		return nil
+	if s.rdb == nil {
+		return ErrDPoPUnavailable
 	}
 	ok, err := s.rdb.SetNX(ctx, dpopJTIKey(jti), "1", dpopReplayWindow).Result()
 	if err != nil {
-		return nil
+		slog.Error("DPoP replay check failed, proof refused", "error", err)
+		return ErrDPoPUnavailable
 	}
 	if !ok {
 		return ErrDPoPReplay
@@ -1142,69 +1185,153 @@ func (s *Service) IsRevoked(ctx context.Context, jti string) bool {
 	return err == nil && exists > 0
 }
 
-func (s *Service) checkLockout(ctx context.Context, email string) error {
+// Failed logins are counted twice: per account and client address, and per
+// account over all addresses. The first counter stops an attacker without
+// locking the owner out elsewhere; the second, with a higher threshold, stops
+// guessing that is spread over many addresses.
+const (
+	failedAttemptWindow      = time.Hour
+	accountLockoutMultiplier = 10
+	defaultMaxLoginAttempts  = 5
+	settingMaxLoginAttempts  = "max_login_attempts"
+	lockoutIPv6PrefixBits    = 64
+	lockoutIPv6AddressBits   = 128
+)
+
+func (s *Service) checkLockout(ctx context.Context, email, ip string) error {
 	if s.rdb == nil {
 		return nil
 	}
-	ttl, err := s.rdb.TTL(ctx, lockoutKey(email)).Result()
-	if err == nil && ttl > 0 {
-		return &AccountLockedError{RetryAfter: ttl}
+	var longest time.Duration
+	for _, key := range []string{lockoutKey(email), addressLockoutKey(email, ip)} {
+		if ttl, err := s.rdb.TTL(ctx, key).Result(); err == nil && ttl > longest {
+			longest = ttl
+		}
+	}
+	if longest > 0 {
+		return &AccountLockedError{RetryAfter: longest}
 	}
 	return nil
 }
+
 func (s *Service) recordFailedAttempt(ctx context.Context, email, ip string) {
 	if s.rdb == nil {
 		return
 	}
-	fkey := failKey(email)
-	count, _ := s.rdb.Incr(ctx, fkey).Result()
-
-	maxAttempts := 5
-	if s.settings != nil {
-		maxAttempts = s.settings.GetInt(ctx, "max_login_attempts", 5)
+	pipe := s.rdb.TxPipeline()
+	byAddress := pipe.Incr(ctx, addressFailKey(email, ip))
+	pipe.Expire(ctx, addressFailKey(email, ip), failedAttemptWindow)
+	total := pipe.Incr(ctx, failKey(email))
+	// The window of the account counter starts at its first failure, so a slow
+	// trickle of guesses cannot keep the account locked forever.
+	pipe.ExpireNX(ctx, failKey(email), failedAttemptWindow)
+	// Lets an unlock find the counters of every address.
+	pipe.SAdd(ctx, failAddressesKey(email), lockoutAddress(ip))
+	pipe.Expire(ctx, failAddressesKey(email), failedAttemptWindow)
+	if _, err := pipe.Exec(ctx); err != nil {
+		slog.Warn("failed login attempt not counted", "error", err)
+		return
 	}
 
-	if count >= int64(maxAttempts) {
-		diff := count - int64(maxAttempts)
-		var d time.Duration
-		switch {
-		case diff < 3:
-			d = 1 * time.Minute
-		case diff < 6:
-			d = 5 * time.Minute
-		default:
-			d = 30 * time.Minute
-		}
-		s.rdb.Set(ctx, lockoutKey(email), "1", d)
+	maxAttempts := int64(defaultMaxLoginAttempts)
+	if s.settings != nil {
+		maxAttempts = int64(s.settings.GetInt(ctx, settingMaxLoginAttempts, defaultMaxLoginAttempts))
+	}
 
-		// Send lockout email alert
-		if s.mailer != nil {
-			var locStr string
-			if s.geoip != nil && ip != "" {
-				if loc, err := s.geoip.Lookup(ip); err == nil {
-					locStr = formatLocation(loc)
-				}
-			}
-			if locStr == "" {
-				locStr = "Unknown"
-			}
-			details := fmt.Sprintf("Your account has been temporarily locked for %v due to multiple failed login attempts.", d)
-			_ = s.mailer.SendSecurityAlert(ctx, email, "account_lockout", ip, locStr, details)
-		}
+	addressLock := lockoutDuration(byAddress.Val(), maxAttempts)
+	accountLock := lockoutDuration(total.Val(), maxAttempts*accountLockoutMultiplier)
+	if addressLock > 0 {
+		s.rdb.Set(ctx, addressLockoutKey(email, ip), "1", addressLock)
+	}
+	if accountLock > 0 {
+		s.rdb.Set(ctx, lockoutKey(email), "1", accountLock)
+	}
+
+	switch {
+	case accountLock > 0:
+		s.sendLockoutAlert(ctx, email, ip, fmt.Sprintf("Your account has been temporarily locked for %v due to multiple failed login attempts.", accountLock))
+	case addressLock > 0:
+		s.sendLockoutAlert(ctx, email, ip, fmt.Sprintf("Sign-in to your account from this address has been temporarily locked for %v due to multiple failed login attempts.", addressLock))
 	}
 }
 
-func (s *Service) clearFailedAttempts(ctx context.Context, email string) {
+// lockoutDuration returns how long to lock after count failures, or 0.
+func lockoutDuration(count, maxAttempts int64) time.Duration {
+	switch diff := count - maxAttempts; {
+	case diff < 0:
+		return 0
+	case diff < 3:
+		return 1 * time.Minute
+	case diff < 6:
+		return 5 * time.Minute
+	default:
+		return 30 * time.Minute
+	}
+}
+
+func (s *Service) sendLockoutAlert(ctx context.Context, email, ip, details string) {
+	if s.mailer == nil {
+		return
+	}
+	location := "Unknown"
+	if s.geoip != nil && ip != "" {
+		if loc, err := s.geoip.Lookup(ip); err == nil {
+			if text := formatLocation(loc); text != "" {
+				location = text
+			}
+		}
+	}
+	_ = s.mailer.SendSecurityAlert(ctx, email, "account_lockout", ip, location, details)
+}
+
+// clearFailedAttempts forgets the failures made from ip after a complete login.
+// Failures from other addresses stay: the owner signing in must not give
+// someone else a fresh set of guesses.
+func (s *Service) clearFailedAttempts(ctx context.Context, email, ip string) {
 	if s.rdb == nil {
 		return
 	}
-	s.rdb.Del(ctx, failKey(email), lockoutKey(email))
+	own, err := s.rdb.GetDel(ctx, addressFailKey(email, ip)).Int64()
+	if err != nil || own <= 0 {
+		return
+	}
+	// An expired account counter must not come back as a negative number.
+	if exists, err := s.rdb.Exists(ctx, failKey(email)).Result(); err != nil || exists == 0 {
+		return
+	}
+	if left, err := s.rdb.DecrBy(ctx, failKey(email), own).Result(); err == nil && left <= 0 {
+		s.rdb.Del(ctx, failKey(email))
+	}
 }
 
-// UnlockUser clears lockout and failure counters for the given user email.
+// AllowlistAdmits reports whether ip would pass the given allowlist setting if
+// it had this value. Other settings do not restrict addresses.
+func (s *Service) AllowlistAdmits(setting, value, ip string) bool {
+	switch setting {
+	case "ip_allowlist":
+		return isIPAllowed(ip, value)
+	case "country_allowlist":
+		return isCountryAllowed(ip, value, s.geoip)
+	default:
+		return true
+	}
+}
+
+// UnlockUser clears lockout and failure counters for the given user email, for
+// every client address.
 func (s *Service) UnlockUser(ctx context.Context, email string) error {
-	s.clearFailedAttempts(ctx, email)
-	return nil
+	if s.rdb == nil {
+		return nil
+	}
+	addresses, err := s.rdb.SMembers(ctx, failAddressesKey(email)).Result()
+	if err != nil {
+		return err
+	}
+	keys := []string{failKey(email), lockoutKey(email), failAddressesKey(email)}
+	for _, address := range addresses {
+		keys = append(keys, addressFailKey(email, address), addressLockoutKey(email, address))
+	}
+	return s.rdb.Del(ctx, keys...).Err()
 }
 
 func (s *Service) revokeJTI(ctx context.Context, jti string, ttl time.Duration) {
@@ -1239,6 +1366,31 @@ func lockoutKey(email string) string {
 
 func failKey(email string) string {
 	return fmt.Sprintf("login:fails:%x", sha256.Sum256([]byte(user.NormalizeEmail(email))))
+}
+
+func addressLockoutKey(email, ip string) string {
+	return lockoutKey(email) + ":" + lockoutAddress(ip)
+}
+
+func addressFailKey(email, ip string) string {
+	return failKey(email) + ":" + lockoutAddress(ip)
+}
+
+func failAddressesKey(email string) string {
+	return failKey(email) + ":addresses"
+}
+
+// lockoutAddress drops the port and groups IPv6 by /64, because one client
+// usually owns that whole range.
+func lockoutAddress(ip string) string {
+	parsed := parseIP(ip)
+	if parsed == nil {
+		return ip
+	}
+	if parsed.To4() == nil {
+		return parsed.Mask(net.CIDRMask(lockoutIPv6PrefixBits, lockoutIPv6AddressBits)).String()
+	}
+	return parsed.String()
 }
 
 func (s *Service) sessionIdleTimeout(ctx context.Context) time.Duration {

@@ -30,6 +30,28 @@ type Service struct {
 	dbPath string
 	mu     sync.RWMutex
 	db     mmdbReader
+
+	internal []*net.IPNet
+}
+
+// SetInternalNetworks names further networks that belong to the organization
+// although their addresses are not private ones (RFC 1918). Call it at startup.
+func (s *Service) SetInternalNetworks(networks []*net.IPNet) {
+	s.internal = networks
+}
+
+// IsInternal reports whether ip is a loopback or private address or lies in one
+// of the configured internal networks.
+func (s *Service) IsInternal(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsPrivate() {
+		return true
+	}
+	for _, network := range s.internal {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
 }
 
 // mockIPs maps specific test IPs to distinct locations to allow testing and dev without a real database file.
@@ -82,9 +104,9 @@ func (s *Service) Lookup(ipStr string) (*Location, error) {
 		return nil, fmt.Errorf("invalid IP address: %s", ipStr)
 	}
 
-	// 1. Check local mock overrides first (or use as fallback)
-	if loc, ok := mockIPs[ipStr]; ok {
-		return &loc, nil
+	// 1. Internal addresses have no place on the map.
+	if s.IsInternal(parsedIP) {
+		return &Location{Country: "Localhost", City: "Local", Latitude: 0, Longitude: 0}, nil
 	}
 
 	s.mu.RLock()
@@ -111,9 +133,9 @@ func (s *Service) Lookup(ipStr string) (*Location, error) {
 		return loc, nil
 	}
 
-	// 3. Fail/default fallback for other IPs when no db is loaded
-	if parsedIP.IsLoopback() || parsedIP.IsPrivate() {
-		return &Location{Country: "Localhost", City: "Local", Latitude: 0, Longitude: 0}, nil
+	// 3. Without a database only the fixed test addresses resolve.
+	if loc, ok := mockIPs[ipStr]; ok {
+		return &loc, nil
 	}
 
 	return nil, fmt.Errorf("geoip database not loaded and no mock mapping for IP: %s", ipStr)

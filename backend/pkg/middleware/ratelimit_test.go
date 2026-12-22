@@ -164,3 +164,28 @@ func TestRateLimiter_FailsOpenAndRecordsMetricOnRedisError(t *testing.T) {
 		t.Errorf("FailOpens()=%d want=%d", got, before+1)
 	}
 }
+
+// A counter that lost its expiry (crash or Redis error between two commands)
+// must not block the address forever.
+func TestRateLimiter_RepairsACounterWithoutExpiry(t *testing.T) {
+	mr := miniredis.RunT(t)
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	defer rdb.Close()
+	mr.Set("rl:stuck:192.0.2.1", "99")
+
+	handler := NewRateLimiter(rdb, "stuck", 2, 10*time.Second).Middleware()(okHandler())
+	send := func() int {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "192.0.2.1:1"
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr.Code
+	}
+	if code := send(); code != http.StatusTooManyRequests {
+		t.Fatalf("status=%d want 429", code)
+	}
+	mr.FastForward(11 * time.Second)
+	if code := send(); code != http.StatusOK {
+		t.Fatalf("after the window: status=%d want 200", code)
+	}
+}

@@ -94,8 +94,9 @@ func (s *Service) authenticateClient(ctx context.Context, clientID, clientSecret
 	return nil
 }
 
-// CreateAuthCodeSession initializes and saves an authorization code session
-func (s *Service) CreateAuthCodeSession(ctx context.Context, userID, clientID, redirectURI string, scopes []string, codeChallenge, codeChallengeMethod, nonce string) (string, error) {
+// CreateAuthCodeSession initializes and saves an authorization code session.
+// authTime is when the user signed in; clients receive it as auth_time.
+func (s *Service) CreateAuthCodeSession(ctx context.Context, userID, clientID, redirectURI string, scopes []string, codeChallenge, codeChallengeMethod, nonce string, authTime time.Time) (string, error) {
 	client, err := s.clientRepo.FindByClientID(ctx, clientID)
 	if err != nil {
 		return "", err
@@ -119,7 +120,8 @@ func (s *Service) CreateAuthCodeSession(ctx context.Context, userID, clientID, r
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: codeChallengeMethod,
 		Nonce:               nonce,
-		AuthTime:            time.Now(),
+		AuthTime:            authTime,
+		IssuedAt:            time.Now(),
 	}
 
 	if err := s.codeStore.Save(ctx, session); err != nil {
@@ -162,7 +164,7 @@ func (s *Service) ExchangeCode(ctx context.Context, code, clientID, clientSecret
 	}
 
 	u, err := s.userSvc.FindByID(ctx, session.UserID)
-	if err != nil || !u.IsActive || s.revokedSince(ctx, session.UserID, session.AuthTime) {
+	if err != nil || !u.IsActive || s.revokedSince(ctx, session.UserID, session.issuedAt()) {
 		return nil, ErrInvalidGrant
 	}
 

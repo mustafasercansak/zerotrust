@@ -63,3 +63,16 @@ func TestTrustedClientIP(t *testing.T) {
 		t.Errorf("expected 10.0.0.1, got %s", rr4.Body.String())
 	}
 }
+
+func TestTrustedClientIP_RefusesAnInvalidForwardedAddress(t *testing.T) {
+	called := false
+	handler := TrustedClientIP(ParseCIDRs("10.0.0.0/8"))(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { called = true }))
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.1:1234"
+	req.Header.Set("X-Real-IP", "not-an-address")
+	rr := httptest.NewRecorder()
+	handler.ServeHTTP(rr, req)
+	if called || rr.Code != http.StatusBadRequest {
+		t.Errorf("called=%v status=%d want a 400", called, rr.Code)
+	}
+}

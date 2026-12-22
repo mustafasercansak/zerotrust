@@ -110,6 +110,7 @@ describe("ServiceAccountsPage page component", () => {
         scopes: ["users:read"],
         created_at: "2026-06-04T12:00:00Z",
         expires_at: "2026-06-10T12:00:00Z",
+        dpop_required: false,
       },
       {
         id: "sa2",
@@ -119,6 +120,7 @@ describe("ServiceAccountsPage page component", () => {
         scopes: [],
         created_at: "2026-06-04T10:00:00Z",
         expires_at: "",
+        dpop_required: true,
       }
     ],
     total: 2,
@@ -161,6 +163,8 @@ describe("ServiceAccountsPage page component", () => {
     const scopeChip = screen.getAllByText("read")[0];
     fireEvent.click(scopeChip);
 
+    fireEvent.click(screen.getByRole("switch", { name: "dpopRequired" }));
+
     // Submit
     const submitBtn = document.querySelector('button[type="submit"]')!;
     fireEvent.click(submitBtn);
@@ -170,6 +174,7 @@ describe("ServiceAccountsPage page component", () => {
         name: "New SA",
         scopes: ["users:read"],
         expires_at: "2026-12-31",
+        dpop_required: true,
       });
     });
   });
@@ -227,10 +232,25 @@ describe("ServiceAccountsPage page component", () => {
 
     const rotateBtn = (await screen.findAllByTestId("KeyIcon"))[0].closest("button")!;
     fireEvent.click(rotateBtn);
+    fireEvent.click(screen.getByRole("button", { name: "rotateSubmit" }));
 
     await waitFor(() => {
-      expect(rotateSpy).toHaveBeenCalledWith("sa1");
+      expect(rotateSpy).toHaveBeenCalledWith("sa1", false);
     });
+  });
+
+  it("can retire the old secret at once and explains a missing permission", async () => {
+    vi.mocked(useMeContext).mockReturnValue({ id: "u1", roles: ["admin"] } as any);
+    vi.spyOn(api.admin, "listServiceAccounts").mockResolvedValue(getMockAccounts());
+    const rotateSpy = vi.spyOn(api.admin, "rotateServiceAccountSecret").mockRejectedValue(new ApiError("forbidden_scope"));
+
+    render(<ServiceAccountsPage />);
+    fireEvent.click((await screen.findAllByTestId("KeyIcon"))[0].closest("button")!);
+    fireEvent.click(screen.getByRole("switch"));
+    fireEvent.click(screen.getByRole("button", { name: "rotateSubmit" }));
+
+    await waitFor(() => expect(rotateSpy).toHaveBeenCalledWith("sa1", true));
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith("errors.forbidden_scope"));
   });
 
   it("handles editing and updating service account details", async () => {
@@ -246,7 +266,7 @@ describe("ServiceAccountsPage page component", () => {
     const nameInput = screen.getByLabelText(/name/i);
     fireEvent.change(nameInput, { target: { value: "Service 1 Updated" } });
 
-    const activeSwitch = screen.getByRole("switch");
+    const activeSwitch = screen.getByRole("switch", { name: "active" });
     fireEvent.click(activeSwitch);
 
     const saveBtn = document.querySelector('button[type="submit"]')!;
@@ -258,8 +278,22 @@ describe("ServiceAccountsPage page component", () => {
         scopes: ["users:read"],
         expires_at: "2026-06-10",
         is_active: false,
+        dpop_required: false,
       });
     });
+  });
+
+  it("shows and keeps the DPoP requirement of the edited account", async () => {
+    vi.mocked(useMeContext).mockReturnValue({ id: "u1", roles: ["admin"] } as any);
+    vi.spyOn(api.admin, "listServiceAccounts").mockResolvedValue(getMockAccounts());
+    const updateSpy = vi.spyOn(api.admin, "updateServiceAccount").mockResolvedValue({} as any);
+
+    render(<ServiceAccountsPage />);
+    fireEvent.click((await screen.findAllByTestId("EditIcon"))[1].closest("button")!);
+    expect((screen.getByRole("switch", { name: "dpopRequired" }) as HTMLInputElement).checked).toBe(true);
+    fireEvent.click(document.querySelector('button[type="submit"]')!);
+
+    await waitFor(() => expect(updateSpy).toHaveBeenCalledWith("sa2", expect.objectContaining({ dpop_required: true })));
   });
 
   it("handles testing and token probe flows", async () => {
@@ -312,6 +346,7 @@ describe("ServiceAccountsPage page component", () => {
 
     const rotateBtn = (await screen.findAllByTestId("KeyIcon"))[0].closest("button")!;
     fireEvent.click(rotateBtn);
+    fireEvent.click(screen.getByRole("button", { name: "rotateSubmit" }));
 
     const copyBtn = (await screen.findByTestId("ContentCopyIcon")).closest("button")!;
     fireEvent.click(copyBtn);
@@ -395,11 +430,12 @@ describe("ServiceAccountsPage page component", () => {
 
     const rotateBtn = (await screen.findAllByTestId("KeyIcon"))[0].closest("button")!;
     fireEvent.click(rotateBtn);
+    fireEvent.click(screen.getByRole("button", { name: "cancel" }));
 
     const revokeBtn = (await screen.findAllByTestId("DeleteOutlinedIcon"))[0].closest("button")!;
     fireEvent.click(revokeBtn);
 
-    expect(confirmMock).toHaveBeenCalledTimes(2);
+    expect(confirmMock).toHaveBeenCalledTimes(1);
     expect(rotateSpy).not.toHaveBeenCalled();
     expect(revokeSpy).not.toHaveBeenCalled();
   });
@@ -487,6 +523,7 @@ describe("ServiceAccountsPage page component", () => {
 
     const rotateBtn = (await screen.findAllByTestId("KeyIcon"))[0].closest("button")!;
     fireEvent.click(rotateBtn);
+    fireEvent.click(screen.getByRole("button", { name: "rotateSubmit" }));
 
     const revokeBtn = (await screen.findAllByTestId("DeleteOutlinedIcon"))[0].closest("button")!;
     fireEvent.click(revokeBtn);
@@ -496,7 +533,7 @@ describe("ServiceAccountsPage page component", () => {
     });
 
     // Create scopes repeated toggles
-    const createBtn = screen.getByRole("button", { name: /\+ create/i });
+    const createBtn = await screen.findByRole("button", { name: /\+ create/i });
     fireEvent.click(createBtn);
     const scopeChip = screen.getAllByText("read")[0];
     fireEvent.click(scopeChip); // Toggle off
@@ -513,6 +550,7 @@ describe("ServiceAccountsPage page component", () => {
 
     const rotateBtn = (await screen.findAllByTestId("KeyIcon"))[0].closest("button")!;
     fireEvent.click(rotateBtn);
+    fireEvent.click(screen.getByRole("button", { name: "rotateSubmit" }));
 
     const revokeBtn = (await screen.findAllByTestId("DeleteOutlinedIcon"))[0].closest("button")!;
     fireEvent.click(revokeBtn);
@@ -725,7 +763,7 @@ describe("ServiceAccountsPage page component", () => {
           is_active: true,
           scopes: ["custom"],
           created_at: "2026-06-04T12:00:00Z",
-          expires_at: "2020-01-01T00:00:00Z",
+          expires_at: "2020-01-01T00:00:00Z", dpop_required: false,
         },
       ],
       total: 1,
@@ -818,6 +856,7 @@ describe("ServiceAccountsPage page component", () => {
 
     const rotateBtn = (await screen.findAllByTestId("KeyIcon"))[0].closest("button")!;
     fireEvent.click(rotateBtn);
+    fireEvent.click(screen.getByRole("button", { name: "rotateSubmit" }));
 
     const copyBtn = (await screen.findByTestId("ContentCopyIcon")).closest("button")!;
     fireEvent.click(copyBtn);

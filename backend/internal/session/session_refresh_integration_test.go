@@ -129,7 +129,8 @@ func createAuthIntegrationSchema(t *testing.T, db *pgxpool.Pool) {
 			revoked_reason TEXT,
 			expires_at TIMESTAMPTZ NOT NULL,
 			created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-			last_used_at TIMESTAMPTZ NOT NULL DEFAULT now()
+			last_used_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+			authenticated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		);
 		CREATE INDEX idx_sessions_user_id ON sessions(user_id);
 		CREATE INDEX idx_sessions_token_hash ON sessions(refresh_token_hash);
@@ -407,4 +408,33 @@ func mapKeys(m map[string]bool) []string {
 		keys = append(keys, key)
 	}
 	return keys
+}
+
+// A refresh replaces the session row; the sign-in time must move to the new one.
+func TestRefreshTokens_KeepsTheSignInTime(t *testing.T) {
+	db := setupAuthIntegrationDB(t)
+	repo := session.NewRepository(db, session.NewEventHub())
+	u := createIntegrationUser(t, db, "signin-time@example.com")
+	svc := newIntegrationAuthService(t, u, repo)
+	ctx := context.Background()
+
+	const refresh = "signin-time-token"
+	if err := repo.Create(ctx, u.ID, hashRefreshToken(refresh), "127.0.0.1", "ua", nil, time.Now().Add(time.Hour)); err != nil {
+		t.Fatalf("create session: %v", err)
+	}
+	if _, err := db.Exec(ctx, `UPDATE sessions SET authenticated_at = now() - interval '40 minutes'`); err != nil {
+		t.Fatalf("age session: %v", err)
+	}
+	pair, err := svc.RefreshTokens(ctx, refresh, "127.0.0.1", "ua", nil)
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	var age float64
+	if err := db.QueryRow(ctx, `SELECT extract(epoch FROM now() - authenticated_at) FROM sessions WHERE refresh_token_hash = $1`,
+		hashRefreshToken(pair.RefreshToken)).Scan(&age); err != nil {
+		t.Fatalf("read new session: %v", err)
+	}
+	if age < 2300 {
+		t.Errorf("the new session says the user signed in %.0f s ago, want about 2400", age)
+	}
 }

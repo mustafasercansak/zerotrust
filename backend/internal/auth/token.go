@@ -54,7 +54,24 @@ type Claims struct {
 
 	Confirmation *Confirmation `json:"cnf,omitempty"`
 
+	// AuthTime is when the user signed in (Unix seconds). It stays the same when
+	// the session is refreshed, unlike the issue time.
+	AuthTime int64 `json:"auth_time,omitempty"`
+
 	jwt.RegisteredClaims
+}
+
+// AuthenticatedAt returns when the user signed in. Tokens issued before the
+// claim existed only carry their issue time.
+func (c *Claims) AuthenticatedAt() time.Time {
+	switch {
+	case c.AuthTime > 0:
+		return time.Unix(c.AuthTime, 0)
+	case c.IssuedAt != nil:
+		return c.IssuedAt.Time
+	default:
+		return time.Time{}
+	}
 }
 
 // HasPermission checks whether this token carries the given resource:action.
@@ -75,6 +92,9 @@ func (c *Claims) HasPermission(resource, action string) bool {
 type TokenPair struct {
 	AccessToken  string
 	RefreshToken string
+	// SessionExpiresAt is when the session ends for good; refreshing does not
+	// extend it.
+	SessionExpiresAt time.Time
 }
 
 type ServiceTokenResponse struct {
@@ -82,7 +102,12 @@ type ServiceTokenResponse struct {
 	ExpiresIn   int64
 }
 
+// GenerateTokenPair issues the tokens of a user who signs in now.
 func GenerateTokenPair(ks *KeyStore, userID, email, locale string, roles, permissions []string, accessTTL time.Duration) (*TokenPair, error) {
+	return generateTokenPair(ks, userID, email, locale, roles, permissions, accessTTL, time.Now())
+}
+
+func generateTokenPair(ks *KeyStore, userID, email, locale string, roles, permissions []string, accessTTL time.Duration, authenticatedAt time.Time) (*TokenPair, error) {
 	now := time.Now()
 	claims := Claims{
 		UserID:      userID,
@@ -92,6 +117,7 @@ func GenerateTokenPair(ks *KeyStore, userID, email, locale string, roles, permis
 		Permissions: permissions,
 		SubType:     SubTypeUser,
 		TokenUse:    TokenUseSession,
+		AuthTime:    authenticatedAt.Unix(),
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        uuid.NewString(),
 			ExpiresAt: jwt.NewNumericDate(now.Add(accessTTL)),

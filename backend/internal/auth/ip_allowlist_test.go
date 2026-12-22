@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"net"
 	"testing"
 
 	"github.com/zerotrust/backend/pkg/geoip"
@@ -205,6 +206,42 @@ func TestSplitEntries(t *testing.T) {
 	for i := range want {
 		if got[i] != want[i] {
 			t.Errorf("index %d: want %q, got %q", i, want[i], got[i])
+		}
+	}
+}
+
+func TestIsCountryAllowed_UnparseableAddressIsRefused(t *testing.T) {
+	if isCountryAllowed("not-an-address", "TR", geoip.NewService("")) {
+		t.Error("an address that cannot be read passed the country rule")
+	}
+}
+
+func TestIsCountryAllowed_ConfiguredInternalNetworkPasses(t *testing.T) {
+	g := geoip.NewService("")
+	if isCountryAllowed("100.0.0.1", "TR", g) {
+		t.Fatal("an address in Japan passed the list without configuration")
+	}
+	_, network, _ := net.ParseCIDR("100.0.0.0/24")
+	g.SetInternalNetworks([]*net.IPNet{network})
+	if !isCountryAllowed("100.0.0.1", "TR", g) {
+		t.Fatal("an address of the configured internal network was refused")
+	}
+}
+
+func TestAllowlistAdmits(t *testing.T) {
+	svc := &Service{geoip: geoip.NewService("")}
+	for _, tc := range []struct {
+		setting, value string
+		want           bool
+	}{
+		{"ip_allowlist", "10.0.0.0/8", false},
+		{"ip_allowlist", "10.0.0.0/8,100.0.0.1", true},
+		{"country_allowlist", "TR", false},
+		{"country_allowlist", "TR,JP", true},
+		{"max_login_attempts", "5", true},
+	} {
+		if got := svc.AllowlistAdmits(tc.setting, tc.value, "100.0.0.1"); got != tc.want {
+			t.Errorf("%s=%q: %v want %v", tc.setting, tc.value, got, tc.want)
 		}
 	}
 }

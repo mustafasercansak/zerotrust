@@ -25,7 +25,7 @@ func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
 }
 
-func (r *Repository) Create(ctx context.Context, name, createdBy string, scopes []string, expiresAt *time.Time) (*ServiceAccount, string, error) {
+func (r *Repository) Create(ctx context.Context, name, createdBy string, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error) {
 	clientID, err := generateClientID()
 	if err != nil {
 		return nil, "", err
@@ -52,11 +52,11 @@ func (r *Repository) Create(ctx context.Context, name, createdBy string, scopes 
 
 	sa := &ServiceAccount{}
 	err = tx.QueryRow(ctx, `
-		INSERT INTO service_accounts (name, client_id, client_secret_hash, created_by, expires_at)
-		VALUES ($1, $2, $3, $4, $5)
-		RETURNING id, name, client_id, client_secret_hash, is_active, created_at, expires_at, old_client_secret_hash, old_secret_expires_at
-	`, name, clientID, string(hash), createdByParam, expiresAt).Scan(
-		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt,
+		INSERT INTO service_accounts (name, client_id, client_secret_hash, created_by, expires_at, dpop_required)
+		VALUES ($1, $2, $3, $4, $5, $6)
+		RETURNING id, name, client_id, client_secret_hash, is_active, created_at, expires_at, old_client_secret_hash, old_secret_expires_at, dpop_required
+	`, name, clientID, string(hash), createdByParam, expiresAt, dpopRequired).Scan(
+		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt, &sa.DPoPRequired,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "unique") {
@@ -84,10 +84,10 @@ func (r *Repository) Create(ctx context.Context, name, createdBy string, scopes 
 func (r *Repository) FindByClientID(ctx context.Context, clientID string) (*ServiceAccount, error) {
 	sa := &ServiceAccount{}
 	err := r.db.QueryRow(ctx, `
-		SELECT id, name, client_id, client_secret_hash, is_active, created_at, expires_at, old_client_secret_hash, old_secret_expires_at
+		SELECT id, name, client_id, client_secret_hash, is_active, created_at, expires_at, old_client_secret_hash, old_secret_expires_at, dpop_required
 		FROM service_accounts WHERE client_id = $1
 	`, clientID).Scan(
-		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt,
+		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt, &sa.DPoPRequired,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -97,6 +97,23 @@ func (r *Repository) FindByClientID(ctx context.Context, clientID string) (*Serv
 	}
 	sa.Scopes, _ = r.getScopes(ctx, sa.ID)
 	return sa, nil
+}
+
+// Get returns the account with the given row id, without its secret hashes.
+func (r *Repository) Get(ctx context.Context, id string) (*ServiceAccount, error) {
+	sa := &ServiceAccount{}
+	err := r.db.QueryRow(ctx, `
+		SELECT id, name, client_id, is_active, created_at, expires_at, dpop_required
+		FROM service_accounts WHERE id = $1
+	`, id).Scan(&sa.ID, &sa.Name, &sa.ClientID, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.DPoPRequired)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	sa.Scopes, err = r.getScopes(ctx, sa.ID)
+	return sa, err
 }
 
 // ListParams configures pagination, sorting, and filtering for List.
@@ -173,7 +190,7 @@ func (r *Repository) List(ctx context.Context, p ListParams) (ListResult, error)
 
 	dataArgs := append(append([]any{}, args...), p.Limit, p.Offset)
 	rows, err := r.db.Query(ctx, fmt.Sprintf(`
-		SELECT sa.id, sa.name, sa.client_id, sa.is_active, sa.created_at, sa.expires_at,
+		SELECT sa.id, sa.name, sa.client_id, sa.is_active, sa.created_at, sa.expires_at, sa.dpop_required,
 		       COALESCE(string_agg(s.scope, ',' ORDER BY s.scope), '') AS scopes
 		FROM service_accounts sa
 		LEFT JOIN service_account_scopes s ON sa.id = s.service_account_id
@@ -191,7 +208,7 @@ func (r *Repository) List(ctx context.Context, p ListParams) (ListResult, error)
 	for rows.Next() {
 		sa := &ServiceAccount{}
 		var scopesStr string
-		if err := rows.Scan(&sa.ID, &sa.Name, &sa.ClientID, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &scopesStr); err != nil {
+		if err := rows.Scan(&sa.ID, &sa.Name, &sa.ClientID, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.DPoPRequired, &scopesStr); err != nil {
 			return ListResult{}, err
 		}
 		if scopesStr != "" {
@@ -215,7 +232,8 @@ func (r *Repository) Revoke(ctx context.Context, id string) error {
 	return err
 }
 
-func (r *Repository) Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool) (*ServiceAccount, error) {
+// Update changes the account. A nil dpopRequired keeps the stored value.
+func (r *Repository) Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error) {
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return nil, err
@@ -225,11 +243,11 @@ func (r *Repository) Update(ctx context.Context, id, name string, scopes []strin
 	sa := &ServiceAccount{}
 	err = tx.QueryRow(ctx, `
 		UPDATE service_accounts
-		SET name = $2, is_active = $3, expires_at = $4
+		SET name = $2, is_active = $3, expires_at = $4, dpop_required = COALESCE($5, dpop_required)
 		WHERE id = $1
-		RETURNING id, name, client_id, client_secret_hash, is_active, created_at, expires_at, old_client_secret_hash, old_secret_expires_at
-	`, id, name, active, expiresAt).Scan(
-		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt,
+		RETURNING id, name, client_id, client_secret_hash, is_active, created_at, expires_at, old_client_secret_hash, old_secret_expires_at, dpop_required
+	`, id, name, active, expiresAt, dpopRequired).Scan(
+		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt, &sa.DPoPRequired,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -325,7 +343,12 @@ func generateSecret() (string, error) {
 	return hex.EncodeToString(b), nil
 }
 
-func (r *Repository) RotateSecret(ctx context.Context, id string) (*ServiceAccount, string, error) {
+// Scopes returns the scopes of the account with the given row id.
+func (r *Repository) Scopes(ctx context.Context, id string) ([]string, error) {
+	return r.getScopes(ctx, id)
+}
+
+func (r *Repository) RotateSecret(ctx context.Context, id string, revokeOld bool) (*ServiceAccount, string, error) {
 	secret, err := generateSecret()
 	if err != nil {
 		return nil, "", err
@@ -351,17 +374,21 @@ func (r *Repository) RotateSecret(ctx context.Context, id string) (*ServiceAccou
 		return nil, "", err
 	}
 
-	// Update with new secret, setting old secret to expire in 1 hour
+	// The old secret expires in 1 hour, or at once when it must be revoked.
+	oldHash := &currentHash
+	if revokeOld {
+		oldHash = nil
+	}
 	sa := &ServiceAccount{}
 	err = tx.QueryRow(ctx, `
 		UPDATE service_accounts
 		SET old_client_secret_hash = $2,
-		    old_secret_expires_at = NOW() + INTERVAL '1 hour',
+		    old_secret_expires_at = CASE WHEN $2::text IS NULL THEN NULL ELSE NOW() + INTERVAL '1 hour' END,
 		    client_secret_hash = $3
 		WHERE id = $1
-		RETURNING id, name, client_id, client_secret_hash, is_active, created_at, expires_at, old_client_secret_hash, old_secret_expires_at
-	`, id, currentHash, string(hash)).Scan(
-		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt,
+		RETURNING id, name, client_id, client_secret_hash, is_active, created_at, expires_at, old_client_secret_hash, old_secret_expires_at, dpop_required
+	`, id, oldHash, string(hash)).Scan(
+		&sa.ID, &sa.Name, &sa.ClientID, &sa.ClientSecretHash, &sa.IsActive, &sa.CreatedAt, &sa.ExpiresAt, &sa.OldClientSecretHash, &sa.OldSecretExpiresAt, &sa.DPoPRequired,
 	)
 	if err != nil {
 		return nil, "", err

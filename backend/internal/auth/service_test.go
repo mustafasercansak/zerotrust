@@ -72,7 +72,7 @@ func (s *logoutSessionStore) RevokeForDevice(ctx context.Context, userID, ip, us
 	return nil
 }
 
-func (s *logoutSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (s *logoutSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
 	return nil
 }
 
@@ -247,7 +247,7 @@ func TestLockout(t *testing.T) {
 	ctx := context.Background()
 
 	// Initial
-	if err := svc.checkLockout(ctx, email); err != nil {
+	if err := svc.checkLockout(ctx, email, "1.1.1.1"); err != nil {
 		t.Fatalf("expected no lockout, got %v", err)
 	}
 
@@ -256,7 +256,7 @@ func TestLockout(t *testing.T) {
 		svc.recordFailedAttempt(ctx, email, "1.1.1.1")
 	}
 
-	err = svc.checkLockout(ctx, email)
+	err = svc.checkLockout(ctx, email, "1.1.1.1")
 	if err == nil {
 		t.Fatalf("expected lockout error")
 	}
@@ -269,8 +269,10 @@ func TestLockout(t *testing.T) {
 	}
 
 	// Clear attempts
-	svc.clearFailedAttempts(ctx, email)
-	if err := svc.checkLockout(ctx, email); err != nil {
+	if err := svc.UnlockUser(ctx, email); err != nil {
+		t.Fatalf("UnlockUser: %v", err)
+	}
+	if err := svc.checkLockout(ctx, email, "1.1.1.1"); err != nil {
 		t.Fatalf("expected no lockout after clear, got %v", err)
 	}
 }
@@ -371,7 +373,7 @@ func TestSessionTimeoutHelpers(t *testing.T) {
 type mockMailer struct {
 	enrollCodes []string
 	enrollErr   error
-	sentAlerts []struct {
+	sentAlerts  []struct {
 		to        string
 		alertType string
 		ipAddress string
@@ -441,4 +443,3 @@ func TestLockoutEmailAlert(t *testing.T) {
 		t.Errorf("expected location 'Sydney, Australia', got %q", alert.location)
 	}
 }
-

@@ -53,6 +53,8 @@ func isHighRiskEvent(e Entry) bool {
 	// 2. Critical administrative/security policy changes or status toggles.
 	criticalActions := map[string]bool{
 		"admin.user.status_update":       true,
+		"admin.user.bulk_status_update":  true,
+		"service_account.secret_rotate":  true,
 		"admin.user.roles_update":        true,
 		"admin.settings.update":          true,
 		"mfa.disable":                    true,
@@ -89,7 +91,7 @@ func (r *Repository) TestWebhook(ctx context.Context, url string) error {
 // — and ensures the target hostname resolves only to public, non-loopback,
 // non-private addresses. Plain http is accepted only when allowInsecure is set
 // (the webhook_allow_insecure setting, intended for local development).
-func validateWebhookURL(rawURL string, allowInsecure bool) error {
+func validateWebhookURL(rawURL string, allowInsecure bool, internal ...*net.IPNet) error {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return fmt.Errorf("invalid webhook URL: %w", err)
@@ -109,15 +111,38 @@ func validateWebhookURL(rawURL string, allowInsecure bool) error {
 		return fmt.Errorf("cannot resolve webhook hostname %q: %w", hostname, err)
 	}
 	for _, addr := range addrs {
-		ip := net.ParseIP(addr)
-		if ip == nil {
-			continue
-		}
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+		if isBlockedWebhookAddress(addr, internal) {
 			return fmt.Errorf("webhook URL resolves to a private or internal address (%s)", addr)
 		}
 	}
 	return nil
+}
+
+// isBlockedWebhookAddress reports whether a webhook must not reach addr. An
+// address that cannot be read (for example one with an IPv6 zone) is blocked.
+func isBlockedWebhookAddress(addr string, internal []*net.IPNet) bool {
+	ip := net.ParseIP(addr)
+	if ip == nil || ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	for _, network := range internal {
+		if network.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// newWebhookClient returns the client for real deliveries. It does not follow
+// redirects: the target would skip the https check of the configured URL.
+func newWebhookClient(internal []*net.IPNet) *http.Client {
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: ssrfSafeTransport(internal),
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 }
 
 // ssrfSafeTransport returns an http.Transport whose DialContext validates every
@@ -125,7 +150,7 @@ func validateWebhookURL(rawURL string, allowInsecure bool) error {
 // that exists when validateWebhookURL and http.Client.Do resolve the hostname
 // independently: an attacker-controlled DNS server could return a public IP
 // during validation, then switch to a private IP for the real TCP dial.
-func ssrfSafeTransport() *http.Transport {
+func ssrfSafeTransport(internal []*net.IPNet) *http.Transport {
 	return &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			host, port, err := net.SplitHostPort(addr)
@@ -137,11 +162,7 @@ func ssrfSafeTransport() *http.Transport {
 				return nil, fmt.Errorf("cannot resolve webhook host %q: %w", host, err)
 			}
 			for _, a := range addrs {
-				ip := net.ParseIP(a)
-				if ip == nil {
-					continue
-				}
-				if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() || ip.IsUnspecified() {
+				if isBlockedWebhookAddress(a, internal) {
 					return nil, fmt.Errorf("webhook host %q resolves to private/internal address %s", host, a)
 				}
 			}
@@ -155,7 +176,7 @@ func (r *Repository) sendWebhook(ctx context.Context, url string, e Entry) error
 	// Skip SSRF check only when a test client has been explicitly injected.
 	if r.webhookClient == nil {
 		allowInsecure := r.settings != nil && r.settings.GetBool(ctx, "webhook_allow_insecure", false)
-		if err := validateWebhookURL(url, allowInsecure); err != nil {
+		if err := validateWebhookURL(url, allowInsecure, r.internalNetworks...); err != nil {
 			return err
 		}
 	}
@@ -220,7 +241,7 @@ func (r *Repository) sendWebhook(ctx context.Context, url string, e Entry) error
 
 	client := r.webhookClient
 	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second, Transport: ssrfSafeTransport()}
+		client = newWebhookClient(r.internalNetworks)
 	}
 	resp, err := client.Do(req)
 	if err != nil {

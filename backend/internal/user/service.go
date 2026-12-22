@@ -24,6 +24,9 @@ type store interface {
 	UpdateAvatar(ctx context.Context, userID, key string, size int) (*User, error)
 }
 
+// PasswordHashCost is the bcrypt cost of every stored password.
+const PasswordHashCost = 12
+
 type Service struct {
 	repo store
 }
@@ -41,7 +44,7 @@ func NormalizeEmail(email string) string {
 
 func (s *Service) Register(ctx context.Context, email, password, locale string) (*User, error) {
 	email = NormalizeEmail(email)
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), PasswordHashCost)
 	if err != nil {
 		return nil, err
 	}
@@ -50,7 +53,7 @@ func (s *Service) Register(ctx context.Context, email, password, locale string) 
 
 func (s *Service) RegisterWithRoles(ctx context.Context, email, password, locale string, roles []string) (*User, error) {
 	email = NormalizeEmail(email)
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), PasswordHashCost)
 	if err != nil {
 		return nil, err
 	}

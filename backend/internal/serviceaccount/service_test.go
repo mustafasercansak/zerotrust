@@ -56,22 +56,33 @@ type fakeServiceAccountRepo struct {
 	rotateSecret     string
 	rotateErr        error
 	rotateID         string
+	rotateRevokeOld  bool
+	scopes           []string
+
+	createDPoPRequired bool
+	updateDPoPRequired *bool
 }
 
-func (r *fakeServiceAccountRepo) Create(ctx context.Context, name, createdBy string, scopes []string, expiresAt *time.Time) (*ServiceAccount, string, error) {
+func (r *fakeServiceAccountRepo) Get(context.Context, string) (*ServiceAccount, error) {
+	return r.findResp, r.findErr
+}
+
+func (r *fakeServiceAccountRepo) Create(ctx context.Context, name, createdBy string, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error) {
 	r.createName = name
 	r.createCreatedBy = createdBy
 	r.createScopes = append([]string(nil), scopes...)
 	r.createExpiresAt = expiresAt
+	r.createDPoPRequired = dpopRequired
 	return r.createSA, r.createSecret, r.createErr
 }
 
-func (r *fakeServiceAccountRepo) Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool) (*ServiceAccount, error) {
+func (r *fakeServiceAccountRepo) Update(ctx context.Context, id, name string, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error) {
 	r.updateID = id
 	r.updateName = name
 	r.updateScopes = append([]string(nil), scopes...)
 	r.updateExpiresAt = expiresAt
 	r.updateActive = active
+	r.updateDPoPRequired = dpopRequired
 	return r.updateSA, r.updateErr
 }
 
@@ -102,8 +113,13 @@ func (r *fakeServiceAccountRepo) CheckSecret(hash, secret string) bool {
 	return r.checkSecretResp
 }
 
-func (r *fakeServiceAccountRepo) RotateSecret(ctx context.Context, id string) (*ServiceAccount, string, error) {
+func (r *fakeServiceAccountRepo) Scopes(context.Context, string) ([]string, error) {
+	return r.scopes, nil
+}
+
+func (r *fakeServiceAccountRepo) RotateSecret(ctx context.Context, id string, revokeOld bool) (*ServiceAccount, string, error) {
 	r.rotateID = id
+	r.rotateRevokeOld = revokeOld
 	return r.rotateResp, r.rotateSecret, r.rotateErr
 }
 
@@ -209,7 +225,7 @@ func TestServiceCreateValidatesScopesAndCallsRepository(t *testing.T) {
 	}
 	caller := &auth.Claims{Permissions: []string{"users:read"}}
 
-	sa, secret, err := svc.Create(context.Background(), "svc", "admin", caller, []string{"users:read"}, &expiresAt)
+	sa, secret, err := svc.Create(context.Background(), "svc", "admin", caller, []string{"users:read"}, &expiresAt, true)
 	if err != nil {
 		t.Fatalf("Create returned error: %v", err)
 	}
@@ -235,7 +251,7 @@ func TestServiceCreateReturnsValidationErrorWithoutCallingRepository(t *testing.
 	}
 	caller := &auth.Claims{Permissions: []string{"audit:read"}}
 
-	_, _, err := svc.Create(context.Background(), "svc", "admin", caller, []string{"users:read"}, nil)
+	_, _, err := svc.Create(context.Background(), "svc", "admin", caller, []string{"users:read"}, nil, false)
 	if !errors.Is(err, ErrForbiddenScope) {
 		t.Fatalf("Create error=%v want ErrForbiddenScope", err)
 	}
@@ -253,7 +269,7 @@ func TestServiceUpdateValidatesScopesAndCallsRepository(t *testing.T) {
 	}
 	caller := &auth.Claims{Permissions: []string{"users:read"}}
 
-	sa, err := svc.Update(context.Background(), "sa1", "updated", caller, []string{"users:read"}, &expiresAt, true)
+	sa, err := svc.Update(context.Background(), "sa1", "updated", caller, []string{"users:read"}, &expiresAt, true, nil)
 	if err != nil {
 		t.Fatalf("Update returned error: %v", err)
 	}
@@ -301,7 +317,7 @@ func TestServicePassthroughMethods(t *testing.T) {
 		t.Fatal("CheckSecret returned false want true")
 	}
 
-	rotated, secret, err := svc.RotateSecret(context.Background(), "sa1")
+	rotated, secret, err := svc.RotateSecret(context.Background(), "sa1", nil, false)
 	if err != nil || rotated != wantSA || secret != "new-secret" {
 		t.Fatalf("RotateSecret got (%v, %q, %v)", rotated, secret, err)
 	}
@@ -331,11 +347,27 @@ func TestServiceUpdateReturnsValidationErrorWithoutCallingRepository(t *testing.
 	}
 	caller := &auth.Claims{Permissions: []string{"audit:read"}}
 
-	_, err := svc.Update(context.Background(), "sa1", "updated", caller, []string{"users:read"}, nil, true)
+	_, err := svc.Update(context.Background(), "sa1", "updated", caller, []string{"users:read"}, nil, true, nil)
 	if !errors.Is(err, ErrForbiddenScope) {
 		t.Fatalf("Update error=%v want ErrForbiddenScope", err)
 	}
 	if repo.updateID != "" {
 		t.Fatal("repository should not be called when validation fails")
+	}
+}
+
+// A new secret gives its reader everything the account may do, so rotating
+// needs the same permissions as creating the account.
+func TestRotateSecret_CallerMustHoldTheScopes(t *testing.T) {
+	repo := &fakeServiceAccountRepo{scopes: []string{"users:delete"}, rotateResp: &ServiceAccount{ID: "sa1"}, rotateSecret: "new"}
+	svc := &Service{repo: repo, scopeValidator: &scopePolicyRepo{permissions: map[string]bool{"users:delete": true}}}
+
+	_, _, err := svc.RotateSecret(context.Background(), "sa1", &auth.Claims{Permissions: []string{"service_accounts:update"}}, true)
+	if !errors.Is(err, ErrForbiddenScope) || repo.rotateID != "" {
+		t.Fatalf("err=%v rotated=%q want ErrForbiddenScope and no rotation", err, repo.rotateID)
+	}
+	_, secret, err := svc.RotateSecret(context.Background(), "sa1", &auth.Claims{Permissions: []string{"users:delete"}}, true)
+	if err != nil || secret != "new" || !repo.rotateRevokeOld {
+		t.Fatalf("secret=%q revokeOld=%v err=%v", secret, repo.rotateRevokeOld, err)
 	}
 }

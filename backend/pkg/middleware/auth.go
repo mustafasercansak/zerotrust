@@ -45,13 +45,17 @@ func Authenticate(ks *auth.KeyStore, authSvc *auth.Service) func(http.Handler) h
 					writeError(w, http.StatusUnauthorized, "invalid_dpop_proof")
 					return
 				}
-				jkt, jti, err := auth.ValidateDPoPProofWithJTI(dpopHeader, r.Method, r.URL.Path)
+				jkt, jti, err := auth.ValidateDPoPProofForToken(dpopHeader, r.Method, r.URL.Path, token)
 				if err != nil || jkt != claims.Confirmation.JKT {
 					writeError(w, http.StatusUnauthorized, "invalid_dpop_proof")
 					return
 				}
 				// Reject replayed proofs (same jti within the skew window). #35
 				if err := authSvc.ConsumeDPoPProof(r.Context(), jti); err != nil {
+					if errors.Is(err, auth.ErrDPoPUnavailable) {
+						writeError(w, http.StatusServiceUnavailable, "dpop_unavailable")
+						return
+					}
 					writeError(w, http.StatusUnauthorized, "invalid_dpop_proof")
 					return
 				}
@@ -87,16 +91,19 @@ func ClaimsFrom(ctx context.Context) *auth.Claims {
 }
 
 // extractToken reads the access token from the httpOnly cookie first,
-// then falls back to the Authorization: Bearer header for API clients.
+// then falls back to the Authorization header for API clients: Bearer, or DPoP
+// for tokens bound to a client key (RFC 9449 §7.1).
 func extractToken(r *http.Request) string {
 	if c, err := r.Cookie("access_token"); err == nil && c.Value != "" {
 		return c.Value
 	}
 	h := r.Header.Get("Authorization")
-	if !strings.HasPrefix(h, "Bearer ") {
-		return ""
+	for _, scheme := range []string{"Bearer ", "DPoP "} {
+		if token, ok := strings.CutPrefix(h, scheme); ok {
+			return token
+		}
 	}
-	return strings.TrimPrefix(h, "Bearer ")
+	return ""
 }
 
 func writeError(w http.ResponseWriter, status int, code string) {

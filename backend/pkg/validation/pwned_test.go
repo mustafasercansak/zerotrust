@@ -72,3 +72,18 @@ func TestIsPasswordPwned_FailOpen(t *testing.T) {
 		t.Error("expected fail-open to return false (allow password), got true")
 	}
 }
+
+// Networks without internet access switch the check off; no request may be sent.
+func TestIsPasswordPwned_CanBeSwitchedOff(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { calls++ }))
+	defer server.Close()
+	oldURL := PwnedAPIURL
+	PwnedAPIURL = server.URL + "/"
+	PwnedCheckEnabled = false
+	defer func() { PwnedAPIURL, PwnedCheckEnabled = oldURL, true }()
+
+	if pwned, err := IsPasswordPwned("pwnedpassword"); pwned || err != nil || calls != 0 {
+		t.Errorf("pwned=%v err=%v requests=%d, want no check at all", pwned, err, calls)
+	}
+}

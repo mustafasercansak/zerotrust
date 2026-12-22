@@ -232,3 +232,20 @@ func TestHandlerUpdate_CacheInvalidation(t *testing.T) {
 		}
 	}
 }
+
+func TestHandlerUpdate_RefusesToLockTheCallerOut(t *testing.T) {
+	store := &mockSettingsStore{}
+	h := NewHandler(store, nil)
+	h.SetCallerCheck(func(_ *http.Request, key, value string) bool { return key != "ip_allowlist" || value == "" })
+
+	rr := httptest.NewRecorder()
+	h.Update(rr, httptest.NewRequest("PATCH", "/api/v1/admin/settings", bytes.NewBufferString(`{"max_login_attempts":"5","ip_allowlist":"10.0.0.0/8"}`)))
+	if rr.Code != http.StatusConflict || len(store.setCalls) != 0 {
+		t.Fatalf("status=%d stored=%v want 409 and nothing stored", rr.Code, store.setCalls)
+	}
+	rr = httptest.NewRecorder()
+	h.Update(rr, httptest.NewRequest("PATCH", "/api/v1/admin/settings", bytes.NewBufferString(`{"ip_allowlist":""}`)))
+	if rr.Code != http.StatusNoContent || len(store.setCalls) != 1 {
+		t.Fatalf("status=%d stored=%v want 204", rr.Code, store.setCalls)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -393,5 +394,44 @@ func TestRepository_LogDoesNotThrottleDifferentIPs(t *testing.T) {
 	defer mu.Unlock()
 	if callCount != 2 {
 		t.Fatalf("expected 2 webhook dispatches for 2 distinct IPs, got %d", callCount)
+	}
+}
+
+func TestWebhook_ConfiguredInternalNetworkIsBlocked(t *testing.T) {
+	const target = "https://198.51.100.11/hook"
+	if err := validateWebhookURL(target, false); err != nil {
+		t.Fatalf("without configuration: %v", err)
+	}
+	_, network, _ := net.ParseCIDR("198.51.100.0/24")
+	if err := validateWebhookURL(target, false, network); err == nil {
+		t.Fatal("the configured internal network is reachable")
+	}
+	conn, err := ssrfSafeTransport([]*net.IPNet{network}).DialContext(context.Background(), "tcp", "198.51.100.11:443")
+	if err == nil {
+		conn.Close()
+		t.Fatal("the transport connected to the internal network")
+	}
+	if !isBlockedWebhookAddress("fe80::1%eth0", nil) {
+		t.Fatal("an address with an IPv6 zone is not blocked")
+	}
+}
+
+func TestWebhook_DoesNotFollowRedirects(t *testing.T) {
+	followed := false
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/target" {
+			followed = true
+			return
+		}
+		http.Redirect(w, r, "/target", http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	client := newWebhookClient(nil)
+	client.Transport = http.DefaultTransport // the real one refuses the local test server
+	repo := NewRepository(nil)
+	repo.SetWebhookClient(client)
+	if err := repo.TestWebhook(context.Background(), server.URL); err == nil || followed {
+		t.Fatalf("err=%v followed=%v want an error and no second request", err, followed)
 	}
 }

@@ -5,8 +5,11 @@ import (
 	"encoding/json"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/zerotrust/backend/pkg/middleware"
 )
 
 // allowedKeys defines which settings are admin-editable and validates their values.
@@ -183,9 +186,19 @@ type CacheInvalidator interface {
 	Invalidate(key string)
 }
 
+// CallerCheck reports whether the caller of r would still get in if the setting
+// key had the given value.
+type CallerCheck func(r *http.Request, key, value string) bool
+
 type Handler struct {
-	repo  SettingsStore
-	cache CacheInvalidator
+	repo        SettingsStore
+	cache       CacheInvalidator
+	callerCheck CallerCheck
+}
+
+// SetCallerCheck makes Update refuse values that would lock the caller out.
+func (h *Handler) SetCallerCheck(check CallerCheck) {
+	h.callerCheck = check
 }
 
 type SettingsStore interface {
@@ -226,6 +239,18 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_value")
 			return
 		}
+		if h.callerCheck != nil && !h.callerCheck(r, k, v) {
+			writeError(w, http.StatusConflict, "would_lock_out_caller")
+			return
+		}
+	}
+
+	// Without the old values the change is still made, only the record is poorer.
+	before, err := h.repo.All(r.Context())
+	for k, v := range req {
+		if err != nil || before[k] != v {
+			middleware.SetAuditChange(r.Context(), k, auditValue(k, before[k]), auditValue(k, v))
+		}
 	}
 
 	for k, v := range req {
@@ -238,6 +263,19 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// auditValue returns the value of a setting as it may appear in the audit log.
+// Webhook addresses often carry a token in the path or query.
+func auditValue(key, value string) string {
+	if key != "webhook_url" || value == "" {
+		return value
+	}
+	u, err := url.Parse(value)
+	if err != nil {
+		return "(hidden)"
+	}
+	return u.Scheme + "://" + u.Host + "/(hidden)"
 }
 
 func writeError(w http.ResponseWriter, status int, code string) {

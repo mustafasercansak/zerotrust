@@ -210,6 +210,8 @@ describe("LoginPage component", () => {
     expect(screen.getByText("secret-xyz")).toBeDefined();
     expect(screen.getByText("code1")).toBeDefined();
     expect(screen.getByText("code2")).toBeDefined();
+    expect(screen.getByText("recoveryCodesTitle")).toBeDefined();
+    expect(screen.getByLabelText("recoveryCodesSaved")).toBeDefined();
   });
 
   it("handles login requiring MFA verification (already setup)", async () => {
@@ -224,10 +226,10 @@ describe("LoginPage component", () => {
     fireEvent.submit(document.querySelector("form")!);
 
     await waitFor(() => {
-      expect(screen.getByLabelText(/MFA Code/i)).toBeDefined();
+      expect(screen.getByLabelText(/mfaOrRecoveryCode/)).toBeDefined();
     });
 
-    const mfaCodeInput = screen.getByLabelText(/MFA Code/i);
+    const mfaCodeInput = screen.getByLabelText(/mfaOrRecoveryCode/);
     fireEvent.change(mfaCodeInput, { target: { value: "123456" } });
 
     const mfaSpy = vi.spyOn(api, "mfaChallenge").mockResolvedValue({ ok: true } as any);
@@ -315,13 +317,13 @@ describe("LoginPage component", () => {
     fireEvent.submit(document.querySelector("form")!);
 
     await waitFor(() => {
-      expect(screen.getByLabelText(/MFA Code/i)).toBeDefined();
+      expect(screen.getByLabelText(/mfaOrRecoveryCode/)).toBeDefined();
     });
 
     vi.spyOn(api, "mfaChallenge").mockRejectedValueOnce(
       new ApiError("rate_limit_exceeded", 10, 429)
     );
-    fireEvent.change(screen.getByLabelText(/MFA Code/i), { target: { value: "123456" } });
+    fireEvent.change(screen.getByLabelText(/mfaOrRecoveryCode/), { target: { value: "123456" } });
     fireEvent.submit(document.querySelector("form")!);
 
     await waitFor(() => {
@@ -390,10 +392,10 @@ describe("LoginPage component", () => {
     fireEvent.submit(document.querySelector("form")!);
 
     await waitFor(() => {
-      expect(screen.getByLabelText(/MFA Code/i)).toBeDefined();
+      expect(screen.getByLabelText(/mfaOrRecoveryCode/)).toBeDefined();
     });
 
-    const mfaCodeInput = screen.getByLabelText(/MFA Code/i);
+    const mfaCodeInput = screen.getByLabelText(/mfaOrRecoveryCode/);
     fireEvent.change(mfaCodeInput, { target: { value: "xxxx-xxxx-xxxx" } });
 
     const mfaSpy = vi.spyOn(api, "mfaChallenge").mockResolvedValue({ ok: true } as any);
@@ -445,13 +447,13 @@ describe("LoginPage component", () => {
     fireEvent.submit(document.querySelector("form")!);
 
     await waitFor(() => {
-      expect(screen.getByLabelText(/MFA Code/i)).toBeDefined();
+      expect(screen.getByLabelText(/mfaOrRecoveryCode/)).toBeDefined();
     });
 
     vi.spyOn(api, "mfaChallenge").mockRejectedValueOnce(
       new ApiError("rate_limit_exceeded", 10, 429)
     );
-    fireEvent.change(screen.getByLabelText(/MFA Code/i), { target: { value: "123456" } });
+    fireEvent.change(screen.getByLabelText(/mfaOrRecoveryCode/), { target: { value: "123456" } });
     fireEvent.submit(document.querySelector("form")!);
 
     await waitFor(() => {

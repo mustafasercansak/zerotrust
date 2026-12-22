@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -24,6 +25,8 @@ type DPoPClaims struct {
 	Htm string `json:"htm"`
 	Htu string `json:"htu"`
 	Iat int64  `json:"iat"`
+	// Ath is the hash of the access token the proof is sent with (RFC 9449 §4.2).
+	Ath string `json:"ath,omitempty"`
 	jwt.RegisteredClaims
 }
 
@@ -52,8 +55,35 @@ func ValidateDPoPProof(tokenStr string, expectedMethod string, expectedURI strin
 // thumbprint (jkt) and the proof's unique identifier (jti). The jti enables
 // replay protection at the call site (see Service.ConsumeDPoPProof, ISSUE_LIST #35).
 func ValidateDPoPProofWithJTI(tokenStr string, expectedMethod string, expectedURI string) (string, string, error) {
+	jkt, claims, err := validateDPoPProof(tokenStr, expectedMethod, expectedURI)
+	if err != nil {
+		return "", "", err
+	}
+	return jkt, claims.Jti, nil
+}
+
+// ValidateDPoPProofForToken verifies a proof that accompanies accessToken. The
+// proof must name that token in its ath claim, so a proof made for one token is
+// worthless with another.
+func ValidateDPoPProofForToken(tokenStr, expectedMethod, expectedURI, accessToken string) (jkt, jti string, err error) {
+	jkt, claims, err := validateDPoPProof(tokenStr, expectedMethod, expectedURI)
+	if err != nil {
+		return "", "", err
+	}
+	if subtle.ConstantTimeCompare([]byte(claims.Ath), []byte(accessTokenHash(accessToken))) != 1 {
+		return "", "", errors.New("ath does not match the access token")
+	}
+	return jkt, claims.Jti, nil
+}
+
+func accessTokenHash(accessToken string) string {
+	h := sha256.Sum256([]byte(accessToken))
+	return base64.RawURLEncoding.EncodeToString(h[:])
+}
+
+func validateDPoPProof(tokenStr string, expectedMethod string, expectedURI string) (string, *DPoPClaims, error) {
 	if tokenStr == "" {
-		return "", "", errors.New("empty DPoP token")
+		return "", nil, errors.New("empty DPoP token")
 	}
 
 	var jwkHeader map[string]any
@@ -116,43 +146,43 @@ func ValidateDPoPProofWithJTI(tokenStr string, expectedMethod string, expectedUR
 	})
 
 	if err != nil {
-		return "", "", err
+		return "", nil, err
 	}
 
 	typ, ok := token.Header["typ"].(string)
 	if !ok || !strings.EqualFold(typ, "dpop+jwt") {
-		return "", "", fmt.Errorf("invalid typ header: %s", typ)
+		return "", nil, fmt.Errorf("invalid typ header: %s", typ)
 	}
 
 	claims, ok := token.Claims.(*DPoPClaims)
 	if !ok || !token.Valid {
-		return "", "", errors.New("invalid token claims")
+		return "", nil, errors.New("invalid token claims")
 	}
 
 	if claims.Jti == "" {
-		return "", "", errors.New("missing jti claim in DPoP proof")
+		return "", nil, errors.New("missing jti claim in DPoP proof")
 	}
 
 	now := time.Now().Unix()
 	// Allow 2-minute skew
 	if claims.Iat < now-120 || claims.Iat > now+120 {
-		return "", "", errors.New("DPoP proof expired or issued in the future")
+		return "", nil, errors.New("DPoP proof expired or issued in the future")
 	}
 
 	if !strings.EqualFold(claims.Htm, expectedMethod) {
-		return "", "", fmt.Errorf("htm mismatch: got %q, expected %q", claims.Htm, expectedMethod)
+		return "", nil, fmt.Errorf("htm mismatch: got %q, expected %q", claims.Htm, expectedMethod)
 	}
 
 	if !validateHTU(claims.Htu, expectedURI, expectedDPoPOrigin) {
-		return "", "", fmt.Errorf("htu mismatch: got %q, expected path %q (origin %q)", claims.Htu, expectedURI, expectedDPoPOrigin)
+		return "", nil, fmt.Errorf("htu mismatch: got %q, expected path %q (origin %q)", claims.Htu, expectedURI, expectedDPoPOrigin)
 	}
 
 	jkt, err := CalculateJKT(jwkHeader)
 	if err != nil {
-		return "", "", fmt.Errorf("calculate JKT failed: %w", err)
+		return "", nil, fmt.Errorf("calculate JKT failed: %w", err)
 	}
 
-	return jkt, claims.Jti, nil
+	return jkt, claims, nil
 }
 
 // validateHTU checks a DPoP proof's htu claim against the expected request path
@@ -214,7 +244,12 @@ func CalculateJKT(jwk map[string]any) (string, error) {
 }
 
 // GenerateDPoPProofForTest generates a valid DPoP proof JWT for test verification.
-func GenerateDPoPProofForTest(privKey ed25519.PrivateKey, method, uri string) (string, error) {
+// Pass the access token when the proof accompanies one.
+func GenerateDPoPProofForTest(privKey ed25519.PrivateKey, method, uri string, accessToken ...string) (string, error) {
+	ath := ""
+	if len(accessToken) > 0 {
+		ath = accessTokenHash(accessToken[0])
+	}
 	pub := privKey.Public().(ed25519.PublicKey)
 	jwk := map[string]any{
 		"kty": "OKP",
@@ -227,6 +262,7 @@ func GenerateDPoPProofForTest(privKey ed25519.PrivateKey, method, uri string) (s
 		Htm: method,
 		Htu: uri,
 		Iat: time.Now().Unix(),
+		Ath: ath,
 	})
 
 	token.Header["typ"] = "dpop+jwt"

@@ -336,3 +336,13 @@ func TestRepositorySetters(t *testing.T) {
 		t.Fatalf("locator returned %q %q want US New York", country, city)
 	}
 }
+
+func TestHandlerExportCSV_NeutralizesFormulas(t *testing.T) {
+	email := "=cmd@example.com"
+	h := NewHandler(&mockAuditStore{listResult: ListResult{Entries: []EntryRow{{Action: "@SUM(A1)", Resource: "-1", UserEmail: &email}}}})
+	rr := httptest.NewRecorder()
+	h.Export(rr, httptest.NewRequest("GET", "/api/v1/admin/audit/export?format=csv", nil))
+	if !strings.Contains(rr.Body.String(), ",'@SUM(A1),'-1,'=cmd@example.com,") {
+		t.Fatalf("formulas are not neutralized: %q", rr.Body.String())
+	}
+}

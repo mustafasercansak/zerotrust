@@ -28,7 +28,7 @@ ZeroTrust is a self-hosted authentication platform built around a Zero Trust mod
 
 **PostgreSQL** holds all durable state: users, sessions (as refresh-token hashes), audit logs, OIDC clients, MFA secrets, WebAuthn credentials, and service accounts.
 
-**Redis** holds ephemeral, time-bound state: rate-limit counters (sliding window), progressive lockout counters, JTI blocklist entries (for instant token revocation), OIDC auth codes, OIDC refresh tokens, and MFA step-up window markers.
+**Redis** holds ephemeral, time-bound state: rate-limit counters (fixed window), progressive lockout counters, JTI blocklist entries (for instant token revocation), OIDC auth codes, OIDC refresh tokens, and MFA step-up window markers.
 
 **OpenBao / Vault** (optional) provides at-rest encryption for sensitive columns (email, TOTP secrets, audit metadata). When `BAO_ADDR` or `VAULT_ADDR` is not set, the server starts without application-level encryption and logs a warning.
 

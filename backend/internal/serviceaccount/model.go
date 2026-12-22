@@ -12,5 +12,6 @@ type ServiceAccount struct {
 	ExpiresAt           *time.Time `db:"expires_at"`
 	OldClientSecretHash *string    `db:"old_client_secret_hash"`
 	OldSecretExpiresAt  *time.Time `db:"old_secret_expires_at"`
+	DPoPRequired        bool       `db:"dpop_required"`
 	Scopes              []string
 }

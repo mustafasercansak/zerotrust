@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -279,7 +281,16 @@ func run(ctx context.Context, cfg config) error {
 
 	settingsRepo := settings.NewRepository(db)
 	settingsCache := settings.NewCache(settingsRepo)
+	// These settings restrict access, so their defaults must never stand in for a
+	// value that could not be read.
+	if err := settingsCache.Preload(rootCtx, "ip_allowlist", "country_allowlist", "device_trust_enabled",
+		"global_mfa_required", "risk_based_auth_enabled", "password_complexity"); err != nil {
+		return err
+	}
 	auditRepo.SetSettingsReader(settingsCache)
+	auditRepo.SetInternalNetworks(cfg.InternalNetworks)
+	validation.PwnedCheckEnabled = cfg.PwnedPasswordCheck
+	sessionRepo.SetSettings(settingsCache)
 	settingsHandler := settings.NewHandler(settingsRepo, settingsCache)
 	// The hardware-attestation gate is advisory: without an MDS/trust-anchor
 	// configuration the attestation certificate chain is not anchored to vendor
@@ -295,7 +306,11 @@ func run(ctx context.Context, cfg config) error {
 		mfaChecker = mfaSvc
 	}
 	authSvc := auth.NewService(userSvc, sessionRepo, &saStoreAdapter{saSvc}, rdb, ks, mfaChecker, settingsCache)
+	settingsHandler.SetCallerCheck(func(r *http.Request, key, value string) bool {
+		return authSvc.AllowlistAdmits(key, value, authmw.ClientIP(r))
+	})
 	geoipSvc := geoip.NewService(cfg.GeoIPDBPath)
+	geoipSvc.SetInternalNetworks(cfg.InternalNetworks)
 	sessionRepo.SetGeoIP(geoipSvc)
 	authSvc.ConfigureSecurityAnomalies(geoipSvc, resilientMailer)
 	auditRepo.SetIPLocator(func(ip string) (string, string) {
@@ -380,7 +395,7 @@ func run(ctx context.Context, cfg config) error {
 	r.Use(skipPaths(globalRL.Middleware(), "/health", "/metrics"))
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
-	r.Use(chimiddleware.Timeout(30 * time.Second))
+	r.Use(requestTimeout(30 * time.Second))
 
 	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -423,9 +438,7 @@ func run(ctx context.Context, cfg config) error {
 		})
 	})
 
-	r.Get("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		writeMetrics(w)
-	})
+	r.Get("/metrics", metricsHandler(cfg.MetricsToken, cfg.DevMode))
 
 	r.Get("/.well-known/jwks.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -630,7 +643,7 @@ func run(ctx context.Context, cfg config) error {
 						return
 					}
 
-					newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+					newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), user.PasswordHashCost)
 					if err != nil {
 						http.Error(w, `{"error":"internal_error"}`, http.StatusInternalServerError)
 						return
@@ -1069,6 +1082,39 @@ func serverTLSConfig() *tls.Config {
 	}
 }
 
+// eventStreamPaths answer with server-sent events and stay open until the
+// caller's access token expires.
+var eventStreamPaths = []string{"/api/v1/sessions/events", "/api/v1/admin/service-accounts/events"}
+
+// requestTimeout cancels requests that take longer than d, except event streams.
+func requestTimeout(d time.Duration) func(http.Handler) http.Handler {
+	return skipPaths(chimiddleware.Timeout(d), eventStreamPaths...)
+}
+
+// metricsHandler serves the metrics to callers that present token as a bearer
+// token. Without a configured token they are only served in development.
+func metricsHandler(token string, devMode bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if token == "" {
+			if !devMode {
+				http.NotFound(w, r)
+				return
+			}
+			writeMetrics(w)
+			return
+		}
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			w.Header().Set("WWW-Authenticate", "Bearer")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			fmt.Fprint(w, `{"error":"unauthorized"}`)
+			return
+		}
+		writeMetrics(w)
+	}
+}
+
 func writeMetrics(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	fmt.Fprintf(w, "# HELP zerotrust_audit_write_failures_total Total audit log write failures.\n")
@@ -1116,6 +1162,9 @@ type config struct {
 	WebAuthnRPDisplayName    string
 	GeoIPDBPath              string
 	OIDCIssuerURL            string
+	InternalNetworks         []*net.IPNet
+	MetricsToken             string
+	PwnedPasswordCheck       bool
 }
 
 func loadConfig() (config, error) {
@@ -1145,7 +1194,7 @@ func loadConfig() (config, error) {
 	}
 	smtpHost := getEnv("SMTP_HOST", "")
 	if smtpHost == "" && !devMode {
-		return config{}, fmt.Errorf("SMTP_HOST must be configured so password-reset emails (which carry live account-takeover links) are actually delivered; set DEV_MODE=true to allow logging reset links to the console instead, for local development only")
+		return config{}, fmt.Errorf("SMTP_HOST must be configured so password-reset emails (which carry live account-takeover links) are actually delivered; set DEV_MODE=true to start without a mail server, for local development only: the server then logs that a mail was due, never the link itself")
 	}
 
 	// A deployment that forgets DATABASE_URL/REDIS_PASSWORD must not boot
@@ -1182,6 +1231,21 @@ func loadConfig() (config, error) {
 		return config{}, err
 	}
 
+	pwnedPasswordCheck, err := boolEnv("PWNED_PASSWORD_CHECK", true)
+	if err != nil {
+		return config{}, err
+	}
+
+	internalNetworks, err := parseNetworks(getEnv("INTERNAL_NETWORKS", ""))
+	if err != nil {
+		return config{}, err
+	}
+
+	// Step-up protected admin actions need a second factor, so without MFA an
+	// administrator could not change anything.
+	if !mfaEnabled && !devMode {
+		return config{}, fmt.Errorf("MFA_ENABLED must be true outside DEV_MODE; administrators confirm changes with a second factor")
+	}
 	keyHex := getEnv("MFA_ENCRYPTION_KEY", "")
 	if !mfaEnabled {
 		if keyHex != "" {
@@ -1259,6 +1323,8 @@ func loadConfig() (config, error) {
 		DevMode:                  devMode,
 		CORSOrigins:              origins,
 		TrustedProxies:           getEnv("TRUSTED_PROXIES", ""),
+		MetricsToken:             getEnv("METRICS_TOKEN", ""),
+		PwnedPasswordCheck:       pwnedPasswordCheck,
 		InitialAdminEmail:        getEnv("INITIAL_ADMIN_EMAIL", ""),
 		InitialAdminPasswordHash: getEnv("INITIAL_ADMIN_PASSWORD_HASH", ""),
 		MFAEncryptionKey:         mfaKey,
@@ -1274,6 +1340,7 @@ func loadConfig() (config, error) {
 		WebAuthnRPDisplayName:    getEnv("WEBAUTHN_RP_DISPLAY_NAME", "ZeroTrust"),
 		GeoIPDBPath:              getEnv("GEOIP_DB_PATH", "./GeoLite2-City.mmdb"),
 		OIDCIssuerURL:            oidcIssuerURL,
+		InternalNetworks:         internalNetworks,
 	}, nil
 }
 
@@ -1301,6 +1368,23 @@ func parseCORSOrigins(raw string) ([]string, error) {
 	return origins, nil
 }
 
+// parseNetworks reads the comma-separated CIDR list of INTERNAL_NETWORKS. A
+// mistyped entry stops the start instead of being skipped without notice.
+func parseNetworks(raw string) ([]*net.IPNet, error) {
+	var networks []*net.IPNet
+	for _, entry := range strings.Split(raw, ",") {
+		if entry = strings.TrimSpace(entry); entry == "" {
+			continue
+		}
+		_, network, err := net.ParseCIDR(entry)
+		if err != nil {
+			return nil, fmt.Errorf("INTERNAL_NETWORKS: %q is not a network in CIDR form", entry)
+		}
+		networks = append(networks, network)
+	}
+	return networks, nil
+}
+
 // meResponse is the JSON shape returned by GET /api/v1/me.
 type meResponse struct {
 	UserID      string   `json:"user_id"`
@@ -1313,6 +1397,8 @@ type meResponse struct {
 	Permissions []string `json:"permissions"`
 	CreatedAt   string   `json:"created_at"`
 	UpdatedAt   string   `json:"updated_at"`
+
+	NotifySecurityEmails bool `json:"notify_security_emails"`
 }
 
 // buildMeResponse assembles the /me payload, normalizing nil slices to empty
@@ -1336,6 +1422,8 @@ func buildMeResponse(profile *user.User, perms []string) meResponse {
 		Permissions: perms,
 		CreatedAt:   profile.CreatedAt.Format("2006-01-02T15:04:05Z"),
 		UpdatedAt:   profile.UpdatedAt.Format("2006-01-02T15:04:05Z"),
+
+		NotifySecurityEmails: profile.NotifySecurityEmails,
 	}
 }
 
@@ -1478,6 +1566,7 @@ func (a *saStoreAdapter) FindByClientID(ctx context.Context, clientID string) (*
 		ExpiresAt:           sa.ExpiresAt,
 		OldClientSecretHash: sa.OldClientSecretHash,
 		OldSecretExpiresAt:  sa.OldSecretExpiresAt,
+		DPoPRequired:        sa.DPoPRequired,
 	}, nil
 }
 

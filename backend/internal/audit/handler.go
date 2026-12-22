@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -125,12 +126,12 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, e := range result.Entries {
 		if err := cw.Write([]string{
-			e.CreatedAt,
-			e.Action,
-			e.Resource,
-			derefStr(e.UserEmail),
-			derefStr(e.UserID),
-			derefStr(e.IPAddress),
+			csvText(e.CreatedAt),
+			csvText(e.Action),
+			csvText(e.Resource),
+			csvText(derefStr(e.UserEmail)),
+			csvText(derefStr(e.UserID)),
+			csvText(derefStr(e.IPAddress)),
 		}); err != nil {
 			http.Error(w, "internal_error", http.StatusInternalServerError)
 			return
@@ -144,6 +145,15 @@ func (h *Handler) Export(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
 	w.Write(buf.Bytes())
+}
+
+// csvText keeps spreadsheet programs from running a value as a formula. An email
+// address, for one, may start with one of these characters.
+func csvText(s string) string {
+	if s != "" && strings.ContainsRune("=+-@\t\r", rune(s[0])) {
+		return "'" + s
+	}
+	return s
 }
 
 func derefStr(s *string) string {

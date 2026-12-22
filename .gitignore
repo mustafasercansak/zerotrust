@@ -12,6 +12,7 @@ infra/certs/
 # ── Go ───────────────────────────────────────
 backend/server
 backend/tmp/
+*.test
 backend/coverage.out
 backend/coverage.tmp.out
 backend/coverage_user.html

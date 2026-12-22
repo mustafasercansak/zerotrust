@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/subtle"
 	"net/http"
-	"strings"
 )
 
 type csrfFailureKey struct{}
@@ -15,8 +14,8 @@ func CSRFFailureFrom(ctx context.Context) string {
 }
 
 // CSRF enforces the double-submit cookie pattern for browser sessions.
-// Requests carrying Authorization: Bearer are exempt (API / service-account clients).
-// Requests with no session cookies at all are exempt (e.g. /auth/login before cookies exist).
+// Requests with no session cookies at all are exempt: /auth/login before cookies
+// exist, and API / service-account clients that send Authorization: Bearer.
 func CSRF() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -27,13 +26,9 @@ func CSRF() func(http.Handler) http.Handler {
 				return
 			}
 
-			// Bearer token = API client; CSRF is not applicable.
-			if strings.HasPrefix(r.Header.Get("Authorization"), "Bearer ") {
-				next.ServeHTTP(w, r)
-				return
-			}
-
-			// No session cookies present means this is a pre-auth request (e.g. login).
+			// Without session cookies this is a pre-auth request (e.g. login) or an
+			// API client with a Bearer token. A Bearer header next to a session
+			// cookie changes nothing: authentication reads the cookie first.
 			_, errAT := r.Cookie("access_token")
 			_, errRT := r.Cookie("refresh_token")
 			if errAT != nil && errRT != nil {

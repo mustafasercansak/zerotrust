@@ -261,7 +261,7 @@ export default function LoginPage() {
               {mfaRecoveryCodes.length > 0 && (
                 <Box sx={{ bgcolor: "background.default", border: 1, borderColor: "divider", borderRadius: 1, p: 1.5, width: "100%" }}>
                   <Typography variant="caption" color="text.secondary" sx={{ display: "block", mb: 1, fontWeight: 700 }}>
-                    Backup Recovery Codes
+                    {t("recoveryCodesTitle")}
                   </Typography>
                   <Box sx={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 1, fontFamily: "monospace", mb: 1.5 }}>
                     {mfaRecoveryCodes.map((c, idx) => (
@@ -281,7 +281,7 @@ export default function LoginPage() {
                     }
                     label={
                       <Typography variant="caption" sx={{ fontWeight: 600 }}>
-                        I have safely stored my backup recovery codes
+                        {t("recoveryCodesSaved")}
                       </Typography>
                     }
                   />
@@ -305,13 +305,13 @@ export default function LoginPage() {
           )}
           {showTotp && (
             <TextField
-              label={isSetup ? t("mfaCode") : "MFA Code / Recovery Code"}
+              label={isSetup ? t("mfaCode") : t("mfaOrRecoveryCode")}
               type="text"
               autoFocus
               required
               value={totpCode}
               onChange={(e) => setTotpCode(e.target.value)}
-              placeholder={isSetup ? "000000" : "000000 or xxxx-xxxx-xxxx"}
+              placeholder={isSetup ? "000000" : `000000 ${t("or")} xxxx-xxxx-xxxx`}
               slotProps={{ htmlInput: { maxLength: 14, style: { textAlign: "center", fontFamily: "monospace" }, "data-testid": "mfa-code-input" } }}
             />
           )}

@@ -821,7 +821,7 @@ func (m *mockSessionRepo) Create(ctx context.Context, userID, tokenHash, ip, use
 func (m *mockSessionRepo) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
 	return nil
 }
-func (m *mockSessionRepo) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (m *mockSessionRepo) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
 	return nil
 }
 func (m *mockSessionRepo) Revoke(ctx context.Context, hash string) error {

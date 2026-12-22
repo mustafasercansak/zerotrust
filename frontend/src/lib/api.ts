@@ -69,6 +69,8 @@ export interface ServiceAccount {
   scopes: string[];
   created_at: string;
   expires_at: string | null;
+  /** Tokens are only issued with a DPoP proof (bound to a client key). */
+  dpop_required: boolean;
 }
 
 export interface ServiceAccountCreated extends ServiceAccount {
@@ -563,21 +565,22 @@ export const api = {
     listServiceAccounts: (p: PageParams) =>
       request<PagedResult<ServiceAccount>>(`/api/v1/admin/service-accounts${buildQuery(p)}`),
 
-    createServiceAccount: (payload: { name: string; scopes: string[]; expires_at?: string }) =>
+    createServiceAccount: (payload: { name: string; scopes: string[]; expires_at?: string; dpop_required?: boolean }) =>
       request<ServiceAccountCreated>("/api/v1/admin/service-accounts", {
         method: "POST",
         body: JSON.stringify(payload),
       }),
 
-    updateServiceAccount: (id: string, payload: { name: string; scopes: string[]; expires_at?: string | null; is_active: boolean }) =>
+    updateServiceAccount: (id: string, payload: { name: string; scopes: string[]; expires_at?: string | null; is_active: boolean; dpop_required?: boolean }) =>
       request<ServiceAccount>(`/api/v1/admin/service-accounts/${id}`, {
         method: "PATCH",
         body: JSON.stringify(payload),
       }),
 
-    rotateServiceAccountSecret: (id: string) =>
+    rotateServiceAccountSecret: (id: string, revokeOldSecret = false) =>
       request<ServiceAccountCreated>(`/api/v1/admin/service-accounts/${id}/rotate`, {
         method: "POST",
+        body: JSON.stringify({ revoke_old_secret: revokeOldSecret }),
       }),
 
     createServiceToken: async (payload: { client_id: string; client_secret: string }) => {

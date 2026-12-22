@@ -70,22 +70,18 @@ func (rl *RateLimiter) Middleware() func(http.Handler) http.Handler {
 }
 
 func (rl *RateLimiter) increment(ctx context.Context, key string) (int, time.Duration, error) {
-	count, err := rl.rdb.Incr(ctx, key).Result()
-	if err != nil {
+	// One transaction, and the expiry is set whenever it is missing: a counter
+	// without expiry would block the client forever.
+	pipe := rl.rdb.TxPipeline()
+	count := pipe.Incr(ctx, key)
+	pipe.ExpireNX(ctx, key, rl.window)
+	remaining := pipe.TTL(ctx, key)
+	if _, err := pipe.Exec(ctx); err != nil {
 		return 0, 0, err
 	}
-	if count == 1 {
-		if err := rl.rdb.Expire(ctx, key, rl.window).Err(); err != nil {
-			return 0, 0, err
-		}
-		return int(count), rl.window, nil
-	}
-	ttl, err := rl.rdb.TTL(ctx, key).Result()
-	if err != nil {
-		return 0, 0, err
-	}
+	ttl := remaining.Val()
 	if ttl <= 0 {
 		ttl = rl.window
 	}
-	return int(count), ttl, nil
+	return int(count.Val()), ttl, nil
 }

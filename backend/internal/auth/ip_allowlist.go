@@ -8,7 +8,7 @@ import (
 	"github.com/zerotrust/backend/pkg/geoip"
 )
 
-var ErrIPNotAllowed      = errors.New("ip_not_allowed")
+var ErrIPNotAllowed = errors.New("ip_not_allowed")
 var ErrCountryNotAllowed = errors.New("country_not_allowed")
 
 // isIPAllowed reports whether ipStr is permitted by the allowlist.
@@ -71,7 +71,8 @@ func splitEntries(s string) []string {
 // Rules:
 //   - Empty allowlist → allow all.
 //   - nil geoip service → allow (can't resolve, fail-open).
-//   - Private / loopback IPs → always allow (Docker, local dev).
+//   - Unreadable address → refuse.
+//   - Private / loopback IPs and INTERNAL_NETWORKS → always allow.
 //   - GeoIP lookup failure → allow (unknown public IP, fail-open).
 //   - Comparison is case-insensitive.
 func isCountryAllowed(ipStr, allowlist string, g *geoip.Service) bool {
@@ -81,9 +82,9 @@ func isCountryAllowed(ipStr, allowlist string, g *geoip.Service) bool {
 
 	ip := parseIP(ipStr)
 	if ip == nil {
-		return true // unparseable → fail-open
+		return false // no readable address, like the IP allowlist
 	}
-	if ip.IsLoopback() || ip.IsPrivate() {
+	if g.IsInternal(ip) {
 		return true // Docker / LAN always passes
 	}
 

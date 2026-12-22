@@ -99,6 +99,10 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		}
 		// Reject replayed proofs (same jti within the skew window). #35
 		if err := h.authSvc.ConsumeDPoPProof(r.Context(), jti); err != nil {
+			if errors.Is(err, ErrDPoPUnavailable) {
+				writeError(w, http.StatusServiceUnavailable, "dpop_unavailable")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "invalid_dpop_proof")
 			return
 		}
@@ -110,6 +114,9 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		status, code := http.StatusUnauthorized, "invalid_client"
 		if errors.Is(err, ErrIPNotAllowed) || errors.Is(err, ErrCountryNotAllowed) {
 			status, code = http.StatusForbidden, err.Error()
+		}
+		if errors.Is(err, ErrDPoPRequired) {
+			status, code = http.StatusBadRequest, err.Error()
 		}
 		h.logAudit(r.Context(), audit.Entry{
 			Action:    "auth.client_credentials_failed",
@@ -130,10 +137,14 @@ func (h *Handler) Token(w http.ResponseWriter, r *http.Request) {
 		Metadata:  serviceTokenMetadata(req.ClientID, "", http.StatusOK),
 	}, true)
 
+	tokenType := "bearer"
+	if dpopJKT != "" {
+		tokenType = "DPoP"
+	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
 		"access_token": resp.AccessToken,
-		"token_type":   "bearer",
+		"token_type":   tokenType,
 		"expires_in":   resp.ExpiresIn,
 	})
 }
@@ -787,6 +798,12 @@ func (h *Handler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) writeCookies(w http.ResponseWriter, r *http.Request, pair *TokenPair) {
 	secure := h.cookiesSecure
 	expAt := time.Now().Add(AccessTTL)
+	// The refresh cookie lives exactly as long as the session, which follows the
+	// session_absolute_timeout_seconds setting.
+	sessionMaxAge := int(RefreshTTL.Seconds())
+	if !pair.SessionExpiresAt.IsZero() {
+		sessionMaxAge = max(1, int(time.Until(pair.SessionExpiresAt).Round(time.Second).Seconds()))
+	}
 
 	http.SetCookie(w, &http.Cookie{
 		Name:     "access_token",
@@ -804,7 +821,7 @@ func (h *Handler) writeCookies(w http.ResponseWriter, r *http.Request, pair *Tok
 		HttpOnly: true,
 		Secure:   secure,
 		SameSite: http.SameSiteStrictMode,
-		MaxAge:   int(RefreshTTL.Seconds()),
+		MaxAge:   sessionMaxAge,
 	})
 	// csrf_token: reuse existing cookie value if present and valid to prevent rotation races
 	// We only reuse it during background token refresh to avoid race conditions. For initial login,
@@ -825,7 +842,7 @@ func (h *Handler) writeCookies(w http.ResponseWriter, r *http.Request, pair *Tok
 		HttpOnly: false,
 		Secure:   secure,
 		SameSite: http.SameSiteStrictMode,
-		MaxAge:   int(RefreshTTL.Seconds()),
+		MaxAge:   sessionMaxAge,
 	})
 	// at_exp: Unix timestamp JS reads to know when to schedule the next refresh
 	http.SetCookie(w, &http.Cookie{

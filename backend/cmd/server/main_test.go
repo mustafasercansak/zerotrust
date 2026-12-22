@@ -25,6 +25,7 @@ import (
 	"github.com/zerotrust/backend/internal/audit"
 	"github.com/zerotrust/backend/internal/serviceaccount"
 	"github.com/zerotrust/backend/internal/testdb"
+	"github.com/zerotrust/backend/internal/user"
 	authmw "github.com/zerotrust/backend/pkg/middleware"
 )
 
@@ -463,6 +464,8 @@ func TestLoadConfig_SMTPHostConfiguredAllowsDevModeFalse(t *testing.T) {
 	t.Setenv("DATABASE_URL", "postgres://user:pass@db.example.com:5432/zerotrust?sslmode=require")
 	t.Setenv("REDIS_PASSWORD", "a-strong-redis-password")
 	t.Setenv("OIDC_ISSUER_URL", "https://auth.example.com")
+	t.Setenv("MFA_ENABLED", "true")
+	t.Setenv("MFA_ENCRYPTION_KEY", strings.Repeat("a", 64))
 	cfg, err := loadConfig()
 	if err != nil {
 		t.Fatalf("loadConfig returned error: %v", err)
@@ -1027,7 +1030,7 @@ func TestRun_ServiceAccountTokenRejectedOnSelfServiceRoutes(t *testing.T) {
 	}
 	defer saPool.Close()
 	saRepo := serviceaccount.NewRepository(saPool)
-	sa, clientSecret, err := saRepo.Create(ctx, "self-service-probe", "", []string{"users:read"}, nil)
+	sa, clientSecret, err := saRepo.Create(ctx, "self-service-probe", "", []string{"users:read"}, nil, false)
 	if err != nil {
 		t.Fatalf("create service account: %v", err)
 	}
@@ -1564,8 +1567,8 @@ func TestRun_AuthenticatedMeRoutes(t *testing.T) {
 	if meAfterNotifResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /me after notifications status=%d want=%d", meAfterNotifResp.StatusCode, http.StatusOK)
 	}
-	if v, _ := meAfterNotif["notify_security_emails"].(bool); v {
-		t.Fatal("GET /me notify_security_emails should be false after opt-out")
+	if v, ok := meAfterNotif["notify_security_emails"].(bool); !ok || v {
+		t.Fatalf("GET /me notify_security_emails=%v want false after opt-out", meAfterNotif["notify_security_emails"])
 	}
 
 	// PATCH /me/notifications: opt back in → 204
@@ -1932,5 +1935,31 @@ func TestRun_RefreshAndAvatarSuccessPaths(t *testing.T) {
 		}
 	case <-time.After(15 * time.Second):
 		t.Fatal("server did not shut down in time")
+	}
+}
+
+func TestBuildMeResponse_CarriesTheNotificationChoice(t *testing.T) {
+	for _, want := range []bool{true, false} {
+		raw, err := json.Marshal(buildMeResponse(&user.User{NotifySecurityEmails: want}, nil))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got map[string]any
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatal(err)
+		}
+		if value, ok := got["notify_security_emails"].(bool); !ok || value != want {
+			t.Errorf("notify_security_emails=%v want %v", got["notify_security_emails"], want)
+		}
+	}
+}
+
+func TestParseNetworks(t *testing.T) {
+	networks, err := parseNetworks(" 198.51.100.0/24, ,fd00:1::/32 ")
+	if err != nil || len(networks) != 2 {
+		t.Fatalf("networks=%v err=%v want two", networks, err)
+	}
+	if _, err := parseNetworks("198.51.100.0/24,198.51.100.11"); err == nil {
+		t.Fatal("an entry without a prefix length was accepted")
 	}
 }

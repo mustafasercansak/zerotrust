@@ -48,8 +48,8 @@ services:
       MFA_ENABLED: ${MFA_ENABLED:-false}
       MFA_ENCRYPTION_KEY: ${MFA_ENCRYPTION_KEY}
       # DEV_MODE relaxes production-only startup guards for local development:
-      # it allows booting with no SMTP_HOST configured (password-reset links
-      # are logged to the console instead of emailed) and permits plaintext
+      # it allows booting with no SMTP_HOST configured (mails are not sent; the
+      # log only says that one was due, never its link) and permits plaintext
       # SMTP delivery when a configured server offers no STARTTLS. Set to
       # "false" and configure real SMTP_* values for any non-local deployment.
       DEV_MODE: "${DEV_MODE:-true}"
@@ -67,6 +67,8 @@ services:
       BAO_TOKEN: "${BAO_TOKEN:-}"
       VAULT_ADDR: "${VAULT_ADDR:-}"
       VAULT_TOKEN: "${VAULT_TOKEN:-}"
+    volumes:
+      - avatar_data:/app/uploads
     depends_on:
       postgres:
         condition: service_healthy
@@ -93,3 +95,4 @@ services:
 volumes:
   postgres_data:
   redis_data:
+  avatar_data:

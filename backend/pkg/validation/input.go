@@ -13,7 +13,6 @@ var (
 	ErrPasswordNoLower   = errors.New("password_no_lowercase")
 	ErrPasswordNoDigit   = errors.New("password_no_digit")
 	ErrPasswordNoSpecial = errors.New("password_no_special")
-	ErrPasswordTooShort6 = errors.New("password_too_short_6")
 	ErrPasswordNoLetter  = errors.New("password_no_letter")
 	ErrPasswordCompromised = errors.New("password_compromised")
 )
@@ -65,8 +64,8 @@ func Password(password string) error {
 func PasswordWithComplexity(password string, complexity string) error {
 	switch complexity {
 	case "low":
-		if len(password) < 6 {
-			return ErrPasswordTooShort6
+		if len(password) < 8 {
+			return ErrPasswordTooShort
 		}
 		if pwned, err := IsPasswordPwned(password); err == nil && pwned {
 			return ErrPasswordCompromised

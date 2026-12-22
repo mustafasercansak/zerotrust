@@ -164,3 +164,27 @@ func TestGeoIP_CloseWithReader(t *testing.T) {
 		t.Fatal("expected db to be nil after Close()")
 	}
 }
+
+func TestGeoIP_InternalNetworksAreConfigurable(t *testing.T) {
+	s := newServiceWithReader(&mockMMDB{record: cityRecord("Italy", "Rome", 41.9, 12.5)})
+	_, network, _ := net.ParseCIDR("198.51.100.0/24")
+
+	if loc, err := s.Lookup("198.51.100.5"); err != nil || loc.Country != "Italy" {
+		t.Fatalf("without configuration: loc=%+v err=%v want the database entry", loc, err)
+	}
+	s.SetInternalNetworks([]*net.IPNet{network})
+	if loc, err := s.Lookup("198.51.100.5"); err != nil || loc.Country != "Localhost" {
+		t.Fatalf("configured network: loc=%+v err=%v want Localhost", loc, err)
+	}
+	if s.IsInternal(net.ParseIP("203.0.113.1")) || !s.IsInternal(net.ParseIP("10.1.1.1")) {
+		t.Fatal("IsInternal is wrong outside the configured network")
+	}
+}
+
+// The fixed test addresses must not hide what the real database says.
+func TestGeoIP_DatabaseWinsOverTestAddresses(t *testing.T) {
+	s := newServiceWithReader(&mockMMDB{record: cityRecord("Germany", "Berlin", 52.5, 13.4)})
+	if loc, err := s.Lookup("100.0.0.1"); err != nil || loc.Country != "Germany" {
+		t.Fatalf("loc=%+v err=%v want the database entry", loc, err)
+	}
+}

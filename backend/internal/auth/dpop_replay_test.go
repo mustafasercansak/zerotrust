@@ -34,23 +34,23 @@ func TestConsumeDPoPProof_RejectsReplay(t *testing.T) {
 	}
 }
 
-func TestConsumeDPoPProof_NoRedisOrEmptyJTI_NoOp(t *testing.T) {
-	// nil Redis disables the check.
+// A replay cannot be recognised without Redis, so the proof must be refused.
+func TestConsumeDPoPProof_FailsClosedWithoutRedis(t *testing.T) {
 	svc := NewService(nil, nil, nil, nil, nil, nil, nil)
-	if err := svc.ConsumeDPoPProof(context.Background(), "anything"); err != nil {
-		t.Fatalf("nil redis should be a no-op, got %v", err)
+	if err := svc.ConsumeDPoPProof(context.Background(), "anything"); !errors.Is(err, ErrDPoPUnavailable) {
+		t.Fatalf("no redis: got %v, want ErrDPoPUnavailable", err)
 	}
 
-	// Empty jti is a no-op even with Redis present.
 	mr, err := miniredis.Run()
 	if err != nil {
 		t.Fatalf("start miniredis: %v", err)
 	}
-	defer mr.Close()
-	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr()})
+	rdb := redis.NewClient(&redis.Options{Addr: mr.Addr(), MaxRetries: -1})
+	defer rdb.Close()
+	mr.Close()
 	svc = NewService(nil, nil, nil, rdb, nil, nil, nil)
-	if err := svc.ConsumeDPoPProof(context.Background(), ""); err != nil {
-		t.Fatalf("empty jti should be a no-op, got %v", err)
+	if err := svc.ConsumeDPoPProof(context.Background(), "anything"); !errors.Is(err, ErrDPoPUnavailable) {
+		t.Fatalf("redis down: got %v, want ErrDPoPUnavailable", err)
 	}
 }
 

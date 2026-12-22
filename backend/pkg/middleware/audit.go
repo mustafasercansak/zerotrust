@@ -41,6 +41,21 @@ func AuditExtrasFrom(ctx context.Context) *AuditExtras {
 	return v
 }
 
+// SetAuditChange records what a request changed, as {"changes": {field: {old, new}}}.
+// Never pass secrets: everyone with audit:read sees the values.
+func SetAuditChange(ctx context.Context, field string, oldValue, newValue any) {
+	extras := AuditExtrasFrom(ctx)
+	if extras == nil {
+		return
+	}
+	changes, _ := extras.data["changes"].(map[string]any)
+	if changes == nil {
+		changes = map[string]any{}
+		extras.Set("changes", changes)
+	}
+	changes[field] = map[string]any{"old": oldValue, "new": newValue}
+}
+
 func AuditLog(repo AuditLogger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -253,6 +268,11 @@ func auditEventFor(method, path string) auditEvent {
 		event.critical = true
 		return event
 	}
+	if method == http.MethodPost && path == "/api/v1/admin/users/bulk-status" {
+		event.action = "admin.user.bulk_status_update"
+		event.critical = true
+		return event
+	}
 	if method == http.MethodPatch && strings.HasPrefix(path, "/api/v1/admin/users/") && strings.HasSuffix(path, "/status") {
 		event.action = "admin.user.status_update"
 		event.critical = true
@@ -294,6 +314,10 @@ func auditEventFor(method, path string) auditEvent {
 	}
 	if strings.HasPrefix(path, "/api/v1/admin/service-accounts/") {
 		switch {
+		case method == http.MethodPost && strings.HasSuffix(path, "/rotate"):
+			event.action = "service_account.secret_rotate"
+			event.critical = true
+			return event
 		case method == http.MethodPatch && strings.HasSuffix(path, "/status"):
 			event.action = "service_account.status_update"
 			event.critical = true

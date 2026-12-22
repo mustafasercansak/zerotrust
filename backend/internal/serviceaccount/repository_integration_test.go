@@ -37,7 +37,7 @@ func TestSARepository_CreateAndFind(t *testing.T) {
 	repo, pool, ctx := setupSARepo(t)
 	defer pool.Close()
 
-	sa, secret, err := repo.Create(ctx, "test-sa", "", []string{"tokens:validate", "users:read"}, nil)
+	sa, secret, err := repo.Create(ctx, "test-sa", "", []string{"tokens:validate", "users:read"}, nil, false)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -69,10 +69,10 @@ func TestSARepository_CreateDuplicateName(t *testing.T) {
 	repo, pool, ctx := setupSARepo(t)
 	defer pool.Close()
 
-	if _, _, err := repo.Create(ctx, "dup-sa", "", nil, nil); err != nil {
+	if _, _, err := repo.Create(ctx, "dup-sa", "", nil, nil, false); err != nil {
 		t.Fatalf("first Create: %v", err)
 	}
-	_, _, err := repo.Create(ctx, "dup-sa", "", nil, nil)
+	_, _, err := repo.Create(ctx, "dup-sa", "", nil, nil, false)
 	if err != ErrNameTaken {
 		t.Fatalf("duplicate name: want ErrNameTaken, got %v", err)
 	}
@@ -84,7 +84,7 @@ func TestSARepository_List(t *testing.T) {
 
 	for i := 0; i < 3; i++ {
 		name := "list-sa-" + string(rune('a'+i))
-		if _, _, err := repo.Create(ctx, name, "", nil, nil); err != nil {
+		if _, _, err := repo.Create(ctx, name, "", nil, nil, false); err != nil {
 			t.Fatalf("Create %d: %v", i, err)
 		}
 	}
@@ -102,12 +102,12 @@ func TestSARepository_Update(t *testing.T) {
 	repo, pool, ctx := setupSARepo(t)
 	defer pool.Close()
 
-	sa, _, err := repo.Create(ctx, "update-sa", "", []string{"users:read"}, nil)
+	sa, _, err := repo.Create(ctx, "update-sa", "", []string{"users:read"}, nil, false)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
-	updated, err := repo.Update(ctx, sa.ID, "updated-sa", []string{"tokens:validate"}, nil, true)
+	updated, err := repo.Update(ctx, sa.ID, "updated-sa", []string{"tokens:validate"}, nil, true, nil)
 	if err != nil {
 		t.Fatalf("Update: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestSARepository_Update(t *testing.T) {
 		t.Fatalf("scopes=%v want=[tokens:validate]", updated.Scopes)
 	}
 
-	_, err = repo.Update(ctx, "00000000-0000-0000-0000-000000000000", "x", nil, nil, true)
+	_, err = repo.Update(ctx, "00000000-0000-0000-0000-000000000000", "x", nil, nil, true, nil)
 	if err != ErrNotFound {
 		t.Fatalf("missing id: want ErrNotFound, got %v", err)
 	}
@@ -128,7 +128,7 @@ func TestSARepository_SetActive(t *testing.T) {
 	repo, pool, ctx := setupSARepo(t)
 	defer pool.Close()
 
-	sa, _, err := repo.Create(ctx, "active-sa", "", nil, nil)
+	sa, _, err := repo.Create(ctx, "active-sa", "", nil, nil, false)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -154,7 +154,7 @@ func TestSARepository_Revoke(t *testing.T) {
 	repo, pool, ctx := setupSARepo(t)
 	defer pool.Close()
 
-	sa, _, err := repo.Create(ctx, "revoke-sa", "", nil, nil)
+	sa, _, err := repo.Create(ctx, "revoke-sa", "", nil, nil, false)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestSARepository_CheckSecret(t *testing.T) {
 	repo, pool, ctx := setupSARepo(t)
 	defer pool.Close()
 
-	sa, secret, err := repo.Create(ctx, "secret-sa", "", nil, nil)
+	sa, secret, err := repo.Create(ctx, "secret-sa", "", nil, nil, false)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -205,12 +205,12 @@ func TestSARepository_RotateSecret(t *testing.T) {
 	repo, pool, ctx := setupSARepo(t)
 	defer pool.Close()
 
-	sa, originalSecret, err := repo.Create(ctx, "rotate-sa", "", nil, nil)
+	sa, originalSecret, err := repo.Create(ctx, "rotate-sa", "", nil, nil, false)
 	if err != nil {
 		t.Fatalf("Create: %v", err)
 	}
 
-	updated, newSecret, err := repo.RotateSecret(ctx, sa.ID)
+	updated, newSecret, err := repo.RotateSecret(ctx, sa.ID, false)
 	if err != nil {
 		t.Fatalf("RotateSecret: %v", err)
 	}
@@ -237,11 +237,52 @@ func TestSARepository_CreateWithExpiry(t *testing.T) {
 	defer pool.Close()
 
 	exp := time.Now().Add(24 * time.Hour)
-	sa, _, err := repo.Create(ctx, "expiry-sa", "", nil, &exp)
+	sa, _, err := repo.Create(ctx, "expiry-sa", "", nil, &exp, false)
 	if err != nil {
 		t.Fatalf("Create with expiry: %v", err)
 	}
 	if sa.ExpiresAt == nil {
 		t.Fatal("expected ExpiresAt to be set")
+	}
+}
+
+func TestSARepository_RotateSecretRevokesTheOldOne(t *testing.T) {
+	repo, pool, ctx := setupSARepo(t)
+	defer pool.Close()
+	sa, _, err := repo.Create(ctx, "rotate-revoke-sa", "", nil, nil, false)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	updated, _, err := repo.RotateSecret(ctx, sa.ID, true)
+	if err != nil {
+		t.Fatalf("RotateSecret: %v", err)
+	}
+	if updated.OldClientSecretHash != nil || updated.OldSecretExpiresAt != nil {
+		t.Errorf("the old secret is still stored: %+v", updated)
+	}
+}
+
+func TestSARepository_DPoPRequired(t *testing.T) {
+	repo, pool, ctx := setupSARepo(t)
+	defer pool.Close()
+	sa, _, err := repo.Create(ctx, "dpop-sa", "", nil, nil, true)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if !sa.DPoPRequired {
+		t.Error("Create lost dpop_required")
+	}
+	// nil keeps the value, false switches it off.
+	updated, err := repo.Update(ctx, sa.ID, "dpop-sa", nil, nil, true, nil)
+	if err != nil || !updated.DPoPRequired {
+		t.Errorf("Update without a value: %+v, %v", updated, err)
+	}
+	off := false
+	if _, err := repo.Update(ctx, sa.ID, "dpop-sa", nil, nil, true, &off); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	got, err := repo.Get(ctx, sa.ID)
+	if err != nil || got.DPoPRequired || got.Name != "dpop-sa" {
+		t.Errorf("Get: %+v, %v", got, err)
 	}
 }

@@ -35,7 +35,13 @@ func TrustedClientIP(trustedCIDRs []*net.IPNet) func(http.Handler) http.Handler 
 			ip := socketAddr(r.RemoteAddr)
 			if len(trustedCIDRs) > 0 && inTrustedCIDR(ip, trustedCIDRs) {
 				if xrip := strings.TrimSpace(r.Header.Get("X-Real-IP")); xrip != "" {
-					ip = xrip
+					// Address rules, rate limits and the audit log rely on this value.
+					parsed := net.ParseIP(xrip)
+					if parsed == nil {
+						writeError(w, http.StatusBadRequest, "invalid_client_address")
+						return
+					}
+					ip = parsed.String()
 				}
 			}
 			r2 := r.Clone(r.Context())

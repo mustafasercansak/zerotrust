@@ -26,15 +26,24 @@ func TestCSRF_SafeMethodsAlwaysPass(t *testing.T) {
 }
 
 func TestCSRF_BearerTokenExempt(t *testing.T) {
-	req := httptest.NewRequest(http.MethodPost, "/", nil)
-	req.Header.Set("Authorization", "Bearer sometoken")
-	// Add session cookies to confirm Bearer wins over cookie presence check.
-	req.AddCookie(&http.Cookie{Name: "access_token", Value: "at"})
-	req.AddCookie(&http.Cookie{Name: "csrf_token", Value: "cs"})
-	rr := httptest.NewRecorder()
-	middleware.CSRF()(okHandler()).ServeHTTP(rr, req)
-	if rr.Code != http.StatusOK {
-		t.Errorf("Bearer exempt: expected 200, got %d", rr.Code)
+	handler := middleware.CSRF()(okHandler())
+	send := func(withSession bool) int {
+		req := httptest.NewRequest(http.MethodPost, "/", nil)
+		req.Header.Set("Authorization", "Bearer sometoken")
+		if withSession {
+			req.AddCookie(&http.Cookie{Name: "access_token", Value: "tok"})
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		return rr.Code
+	}
+	if code := send(false); code != http.StatusOK {
+		t.Errorf("API client without cookies: status=%d want 200", code)
+	}
+	// The session cookie decides who the caller is, so an arbitrary header must
+	// not switch the check off.
+	if code := send(true); code != http.StatusForbidden {
+		t.Errorf("browser session with a Bearer header: status=%d want 403", code)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -50,6 +51,8 @@ type Repository struct {
 	locator       IPLocator
 	settings      SettingsReader
 	webhookClient *http.Client
+	// internalNetworks must not be reached by webhooks, like private addresses.
+	internalNetworks []*net.IPNet
 
 	webhookThrottleMu sync.Mutex
 	webhookThrottle   map[string]time.Time
@@ -87,6 +90,11 @@ func (r *Repository) shouldDispatchWebhook(ip, action string) bool {
 
 func NewRepository(db *pgxpool.Pool) *Repository {
 	return &Repository{db: db}
+}
+
+// SetInternalNetworks names further networks that webhooks must not reach.
+func (r *Repository) SetInternalNetworks(networks []*net.IPNet) {
+	r.internalNetworks = networks
 }
 
 func (r *Repository) SetSecretsClient(c encrypter) {

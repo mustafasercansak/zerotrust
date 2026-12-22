@@ -10,7 +10,7 @@ Access tokens are issued as `httpOnly` cookies named `access_token`. They are no
 
 The `refresh_token` cookie is rotated on each successful `POST /api/v1/auth/refresh` call. Present the `X-CSRF-Token` header (obtained from the `csrf_token` cookie) on all state-mutating requests.
 
-**Service accounts** use HTTP Basic Auth (`client_id:client_secret`) against `POST /oauth2/token` with `grant_type=client_credentials`.
+**Service accounts** send their `client_id` and `client_secret` as JSON to [`POST /api/v1/auth/token`](#post-apiv1authtoken) and use the returned token in the `Authorization` header.
 
 ---
 
@@ -21,6 +21,8 @@ On login, the server sets a `csrf_token` cookie that is readable by JavaScript (
 ```
 X-CSRF-Token: <value of csrf_token cookie>
 ```
+
+Requests without session cookies, such as API clients that send `Authorization: Bearer`, do not need it.
 
 Failures are logged as `auth.csrf.failure` in the audit log.
 
@@ -81,7 +83,7 @@ Dependency health check. Used by Docker Compose and load balancers.
 
 ### `GET /metrics`
 
-Prometheus-format plain text metrics.
+Prometheus-format plain text metrics. Needs `Authorization: Bearer <METRICS_TOKEN>`, otherwise `401 unauthorized`. Without a configured `METRICS_TOKEN` the endpoint answers `404`, except with `DEV_MODE=true`, where it is open.
 
 ```
 # HELP zerotrust_audit_write_failures_total Total audit log write failures.
@@ -147,13 +149,13 @@ With `"mfa_enrollment_required": true` the account has no second factor yet: a 6
 | Code | HTTP | Meaning |
 |---|---|---|
 | `invalid_credentials` | 401 | Wrong email or password |
-| `account_inactive` | 403 | Account is disabled |
+| `user_inactive` | 401 | Account is disabled |
 | `account_locked` | 429 | Progressive lockout active; `Retry-After` header set |
 | `mfa_enrollment_unavailable` | 503 | MFA must be set up, but the code could not be emailed |
 | `high_risk_blocked` | 403 | Risk score exceeded block threshold and risk-based auth is enabled |
-| `ip_blocked` | 403 | Source IP is not on the IP allowlist |
-| `country_blocked` | 403 | Source country is not on the country allowlist |
-| `device_blocked` | 403 | Device/browser fails device trust policy |
+| `ip_not_allowed` | 403 | Source IP is not on the IP allowlist |
+| `country_not_allowed` | 403 | Source country is not on the country allowlist |
+| `device_not_allowed` | 403 | Device/browser fails device trust policy |
 
 ### `POST /api/v1/auth/mfa/enroll`
 
@@ -228,19 +230,23 @@ Start a usernameless (discoverable credential) WebAuthn login. No request body r
 
 ### `POST /api/v1/auth/token`
 
-DPoP-bound token issuance. Used by clients that opt into Proof-of-Possession binding.
+Issues an access token to a service account.
 
-**Headers required:** `DPoP: <proof JWT>`
+**Header:** `DPoP: <proof JWT>` binds the token to the client's key. It is optional, except for accounts with `dpop_required`.
 
 **Request:**
 ```json
-{ "grant_type": "password", "email": "…", "password": "…" }
+{ "grant_type": "client_credentials", "client_id": "svc_…", "client_secret": "…" }
 ```
 
-**Response `200 OK`:**
+**Response `200 OK`:** (`token_type` is `bearer` without a proof)
 ```json
-{ "access_token": "…", "token_type": "DPoP", "expires_in": 60 }
+{ "access_token": "…", "token_type": "DPoP", "expires_in": 300 }
 ```
+
+A bound token is sent as `Authorization: DPoP <token>` (`Bearer` works too) together with a new proof for every request. That proof needs the `ath` claim: the base64url SHA-256 hash of the access token.
+
+**Error codes:** `invalid_client` (401), `ip_not_allowed`, `country_not_allowed` (403), `dpop_proof_required` (400, the account only gets bound tokens), `invalid_dpop_proof` (400 here, 401 on other endpoints), `dpop_unavailable` (503, Redis is down, so a replayed proof could not be recognised).
 
 ### `POST /api/v1/auth/refresh`
 
@@ -281,12 +287,12 @@ Consume a reset token and set a new password.
 
 **Request:**
 ```json
-{ "token": "<from email link>", "new_password": "…" }
+{ "token": "<from email link>", "password": "…" }
 ```
 
-**Response `204 No Content`**: token consumed, all sessions and OIDC refresh tokens revoked, security alert email sent.
+**Response `200 OK`**: `{"ok": true}`. The token is consumed, all sessions and OIDC refresh tokens are revoked, and a security alert email is sent.
 
-**Error codes:** `invalid_token`, `token_expired`, `password_too_weak`.
+**Error codes** (400): `invalid_token` (unknown, used or expired), `password_reuse_forbidden`, `missing_fields`, and the password rule that was not met, such as `password_too_short`.
 
 ---
 
@@ -294,13 +300,15 @@ Consume a reset token and set a new password.
 
 ### `GET /oauth2/authorize`
 
-Start the authorization code flow. Query parameters: `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`.
+Start the authorization code flow. Query parameters: `response_type=code`, `client_id`, `redirect_uri`, `scope`, `state`, `nonce`, `code_challenge`, `code_challenge_method`, `prompt`, `max_age`.
+
+`max_age` counts from the time the user signed in, which the ID token carries as `auth_time`; refreshing the session does not change it. When `prompt=login` or `max_age` asks for a new sign-in, the login page returns to this endpoint with an added `reauth_after` parameter, so the user is asked once.
 
 Redirects to the frontend consent screen if the user is authenticated, or to login first. A signed-in user whose address or country is not allowed is sent back to `redirect_uri` with `error=access_denied`.
 
 ### `POST /oauth2/token`
 
-Exchange an authorization code, or use client credentials for M2M.
+Exchange an authorization code or a refresh token. Service accounts use [`POST /api/v1/auth/token`](#post-apiv1authtoken) instead.
 
 **`authorization_code` grant:**
 ```
@@ -309,12 +317,6 @@ grant_type=authorization_code&code=…&redirect_uri=…&code_verifier=…
 Basic Auth: `client_id:client_secret`
 
 Confidential clients (every client created in the admin panel) must present their `client_secret`, also when they use PKCE. The client is authenticated before the code is consumed, so a failed attempt does not invalidate the code.
-
-**`client_credentials` grant (service accounts):**
-```
-grant_type=client_credentials&scope=…
-```
-Basic Auth: `client_id:client_secret`
 
 **`refresh_token` grant:**
 ```
@@ -665,6 +667,8 @@ Aggregated trends for the security dashboard: login volume, failure rates, anoma
 
 Query params: `limit`, `offset`, `user_id`, `action`, `from`, `to`, `sort_by`, `sort_dir`.
 
+Changes to a user's roles or status, to system settings and to service accounts carry `metadata.changes`, for example `{"roles": {"old": ["viewer"], "new": ["admin"]}}`.
+
 ### `GET /api/v1/admin/audit/export`
 
 **Permission:** `audit:read`
@@ -726,11 +730,13 @@ All OIDC client mutations require `admin` role + step-up MFA.
 }
 ```
 
+Every redirect URI must be an `https` address, an `http` address on `localhost` or a loopback address, or an app scheme in reverse domain form (`com.example.app:/callback`), without a fragment. Anything else answers `400 invalid_redirect_uri`.
+
 **Response** includes the plaintext `client_secret` (shown once).
 
 ### `PUT /api/v1/admin/oidc/clients/{id}`
 
-Update client metadata (not the secret).
+Update client metadata (not the secret). The redirect URI rules are the same, so a client registered earlier with a plain `http` address needs a new one when it is edited.
 
 ### `DELETE /api/v1/admin/oidc/clients/{id}`
 
@@ -754,14 +760,16 @@ Service accounts are M2M credentials that use the `client_credentials` OAuth2 gr
 
 **Request:**
 ```json
-{ "name": "…", "description": "…", "scopes": ["…"], "expires_at": "2027-01-01T00:00:00Z" }
+{ "name": "…", "scopes": ["…"], "expires_at": "2027-01-01", "dpop_required": false }
 ```
 
-**Response** includes the plaintext `client_secret` (shown once).
+**Response** includes the plaintext `client_secret` (shown once). With `dpop_required` the account only gets tokens that are bound to a client key.
 
 ### `PATCH /api/v1/admin/service-accounts/{id}`
 
 **Permission:** `service_accounts:update` + step-up MFA
+
+Same body as creating, plus `is_active`. Leaving out `dpop_required` keeps its value. Turning it on affects new tokens; unbound tokens already issued expire within 5 minutes.
 
 ### `PATCH /api/v1/admin/service-accounts/{id}/status`
 
@@ -769,7 +777,9 @@ Service accounts are M2M credentials that use the `client_credentials` OAuth2 gr
 
 ### `POST /api/v1/admin/service-accounts/{id}/rotate`
 
-**Permission:** `service_accounts:update` + step-up MFA. Returns new plaintext secret.
+**Permission:** `service_accounts:update` + step-up MFA, and every scope of the account itself (`403 forbidden_scope` otherwise). Returns the new plaintext secret.
+
+The body is optional: `{"revoke_old_secret": true}` stops the old secret at once. By default it keeps working for one hour. Access tokens already issued stay valid until they expire (5 minutes).
 
 ### `DELETE /api/v1/admin/service-accounts/{id}`
 

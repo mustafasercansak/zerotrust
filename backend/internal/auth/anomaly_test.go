@@ -25,7 +25,7 @@ func (s *testAnomalySessionStore) Create(ctx context.Context, userID, tokenHash,
 func (s *testAnomalySessionStore) RevokeForDevice(ctx context.Context, userID, ip, userAgent string, deviceInfo map[string]string) error {
 	return nil
 }
-func (s *testAnomalySessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (s *testAnomalySessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
 	return nil
 }
 func (s *testAnomalySessionStore) Revoke(ctx context.Context, hash string) error {
@@ -365,8 +365,8 @@ func TestLogin_RiskScoreIncludesRecentFailedAttemptsBeforeClearing(t *testing.T)
 	mfaChecker := &testAnomalyMFAChecker{enabled: true}
 	svc := NewService(reader, store, &testServiceAccountStore{}, rdb, ks, mfaChecker, setts)
 
-	svc.recordFailedAttempt(context.Background(), email, "1.1.1.1")
-	svc.recordFailedAttempt(context.Background(), email, "1.1.1.1")
+	svc.recordFailedAttempt(context.Background(), email, "1.2.3.4")
+	svc.recordFailedAttempt(context.Background(), email, "1.2.3.4")
 
 	res, err := svc.Login(context.Background(), email, "pass", "1.2.3.4", "Chrome", nil)
 	if err != nil {

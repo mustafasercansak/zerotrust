@@ -138,3 +138,34 @@ func TestCacheGetBoolCachedNonBoolReturnsDefault(t *testing.T) {
 		t.Fatalf("store calls=%d want=1 (second call must use cache)", len(store.calls))
 	}
 }
+
+// The default of an allowlist is "everybody": a failing query must not turn
+// the list off.
+func TestCache_KeepsTheLastKnownValueWhenTheStoreFails(t *testing.T) {
+	ctx := context.Background()
+	store := &fakeCacheStore{values: map[string]string{"ip_allowlist": "10.0.0.0/8"}}
+	cache := NewCache(store)
+	if err := cache.Preload(ctx, "ip_allowlist"); err != nil {
+		t.Fatalf("Preload: %v", err)
+	}
+	cache.Invalidate("ip_allowlist")
+	store.err = errors.New("connection lost")
+	if got := cache.GetString(ctx, "ip_allowlist", ""); got != "10.0.0.0/8" {
+		t.Fatalf("store down: %q want the last known value", got)
+	}
+	store.err = ErrNotFound
+	if got := cache.GetString(ctx, "ip_allowlist", ""); got != "" {
+		t.Fatalf("setting removed: %q want the default", got)
+	}
+}
+
+func TestCache_PreloadReportsAnUnreadableStore(t *testing.T) {
+	store := &fakeCacheStore{err: ErrNotFound}
+	if err := NewCache(store).Preload(context.Background(), "ip_allowlist"); err != nil {
+		t.Fatalf("missing setting: %v", err)
+	}
+	store.err = errors.New("boom")
+	if err := NewCache(store).Preload(context.Background(), "ip_allowlist"); err == nil {
+		t.Fatal("an unreadable store was accepted at startup")
+	}
+}

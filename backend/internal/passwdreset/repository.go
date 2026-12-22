@@ -9,6 +9,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/zerotrust/backend/internal/user"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -129,7 +130,7 @@ func (r *Repository) ConsumeAndReset(ctx context.Context, rawToken, newPassword 
 		return "", ErrPasswordReuseForbidden
 	}
 
-	newHash, err := bcrypt.GenerateFromPassword([]byte(newPassword), 12)
+	newHash, err := bcrypt.GenerateFromPassword([]byte(newPassword), user.PasswordHashCost)
 	if err != nil {
 		return "", err
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -104,35 +105,46 @@ func TestEventsAcceptsClaimsFromContext(t *testing.T) {
 }
 
 type fakeServiceAccountService struct {
-	createErr      error
-	updateErr      error
-	listErr        error
-	revokeErr      error
-	setActiveErr   error
-	rotateErr      error
-	createdScopes  []string
-	createdName    string
-	updatedName    string
-	updatedScopes  []string
-	updatedActive  bool
-	updatedID      string
-	updatedExpiry  *time.Time
-	setActiveValue bool
-	listResult     ListResult
-	listParams     ListParams
-	revokeID       string
+	rotateRevokeOld bool
+	createErr       error
+	updateErr       error
+	listErr         error
+	revokeErr       error
+	setActiveErr    error
+	rotateErr       error
+	createdScopes   []string
+	createdName     string
+	updatedName     string
+	updatedScopes   []string
+	updatedActive   bool
+	updatedID       string
+	updatedExpiry   *time.Time
+	setActiveValue  bool
+	listResult      ListResult
+	listParams      ListParams
+	revokeID        string
+	createdBy       string
+	current         *ServiceAccount
 }
 
-func (s *fakeServiceAccountService) Create(ctx context.Context, name, createdBy string, caller *auth.Claims, scopes []string, expiresAt *time.Time) (*ServiceAccount, string, error) {
+func (s *fakeServiceAccountService) Get(context.Context, string) (*ServiceAccount, error) {
+	if s.current == nil {
+		return nil, ErrNotFound
+	}
+	return s.current, nil
+}
+
+func (s *fakeServiceAccountService) Create(ctx context.Context, name, createdBy string, caller *auth.Claims, scopes []string, expiresAt *time.Time, dpopRequired bool) (*ServiceAccount, string, error) {
 	s.createdName = name
+	s.createdBy = createdBy
 	s.createdScopes = scopes
 	if s.createErr != nil {
 		return nil, "", s.createErr
 	}
-	return &ServiceAccount{ID: "sa1", Name: name, ClientID: "svc_1", IsActive: true, Scopes: scopes, CreatedAt: time.Now()}, "secret", nil
+	return &ServiceAccount{ID: "sa1", Name: name, ClientID: "svc_1", IsActive: true, Scopes: scopes, CreatedAt: time.Now(), DPoPRequired: dpopRequired}, "secret", nil
 }
 
-func (s *fakeServiceAccountService) Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool) (*ServiceAccount, error) {
+func (s *fakeServiceAccountService) Update(ctx context.Context, id, name string, caller *auth.Claims, scopes []string, expiresAt *time.Time, active bool, dpopRequired *bool) (*ServiceAccount, error) {
 	s.updatedID = id
 	s.updatedName = name
 	s.updatedScopes = scopes
@@ -141,7 +153,7 @@ func (s *fakeServiceAccountService) Update(ctx context.Context, id, name string,
 	if s.updateErr != nil {
 		return nil, s.updateErr
 	}
-	return &ServiceAccount{ID: id, Name: name, ClientID: "svc_1", IsActive: active, Scopes: scopes, CreatedAt: time.Now()}, nil
+	return &ServiceAccount{ID: id, Name: name, ClientID: "svc_1", IsActive: active, Scopes: scopes, CreatedAt: time.Now(), DPoPRequired: dpopRequired != nil && *dpopRequired}, nil
 }
 
 func (s *fakeServiceAccountService) List(ctx context.Context, p ListParams) (ListResult, error) {
@@ -162,7 +174,8 @@ func (s *fakeServiceAccountService) SetActive(ctx context.Context, id string, ac
 	return s.setActiveErr
 }
 
-func (s *fakeServiceAccountService) RotateSecret(ctx context.Context, id string) (*ServiceAccount, string, error) {
+func (s *fakeServiceAccountService) RotateSecret(ctx context.Context, id string, _ *auth.Claims, revokeOld bool) (*ServiceAccount, string, error) {
+	s.rotateRevokeOld = revokeOld
 	if s.rotateErr != nil {
 		return nil, "", s.rotateErr
 	}
@@ -513,4 +526,21 @@ func TestRevokeAndRotateInternalErrors(t *testing.T) {
 			t.Fatalf("status=%d want=%d body=%s", rr.Code, http.StatusInternalServerError, rr.Body.String())
 		}
 	})
+}
+
+func TestRotateSecret_CanRetireTheOldSecretAtOnce(t *testing.T) {
+	for body, want := range map[string]bool{"": false, `{}`: false, `{"revoke_old_secret":true}`: true} {
+		svc := &fakeServiceAccountService{}
+		h := &Handler{svc: svc, hub: NewEventHub()}
+		rr := httptest.NewRecorder()
+		h.RotateSecret(rr, httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body)))
+		if rr.Code != http.StatusOK || svc.rotateRevokeOld != want {
+			t.Errorf("body %q: status=%d revoke=%v want 200 %v", body, rr.Code, svc.rotateRevokeOld, want)
+		}
+	}
+	rr := httptest.NewRecorder()
+	(&Handler{svc: &fakeServiceAccountService{}, hub: NewEventHub()}).RotateSecret(rr, httptest.NewRequest(http.MethodPost, "/", strings.NewReader("{broken")))
+	if rr.Code != http.StatusBadRequest {
+		t.Errorf("broken body: status=%d want 400", rr.Code)
+	}
 }

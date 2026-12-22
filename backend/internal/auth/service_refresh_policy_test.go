@@ -30,7 +30,7 @@ func (s *testSessionStoreSingleWinner) RevokeForDevice(ctx context.Context, user
 	return nil
 }
 
-func (s *testSessionStoreSingleWinner) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (s *testSessionStoreSingleWinner) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
 	s.mu.Lock()
 	if s.used {
 		s.mu.Unlock()
@@ -39,7 +39,7 @@ func (s *testSessionStoreSingleWinner) RotateSession(ctx context.Context, oldHas
 	s.used = true
 	s.mu.Unlock()
 
-	_, _, _, _, _, err := generate(s.rotateUserID, s.lastActiveAt, s.currentExpires)
+	_, _, _, _, _, err := generate(s.rotateUserID, s.lastActiveAt, s.currentExpires, time.Now())
 	return err
 }
 
@@ -86,6 +86,8 @@ type testSessionStore struct {
 
 	receivedNewExpiry time.Time
 	rotateErr         error
+
+	rotateAuthenticatedAt time.Time
 }
 
 func (s *testSessionStore) Create(ctx context.Context, userID, tokenHash, ip, userAgent string, deviceInfo map[string]string, expiresAt time.Time) error {
@@ -96,11 +98,11 @@ func (s *testSessionStore) RevokeForDevice(ctx context.Context, userID, ip, user
 	return nil
 }
 
-func (s *testSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
+func (s *testSessionStore) RotateSession(ctx context.Context, oldHash string, generate func(userID string, lastActiveAt, currentExpiresAt, authenticatedAt time.Time) (newHash, ip, ua string, deviceInfo map[string]string, expiresAt time.Time, err error)) error {
 	if s.rotateErr != nil {
 		return s.rotateErr
 	}
-	_, _, _, _, exp, err := generate(s.rotateUserID, s.rotateLastActive, s.rotateExpiresAt)
+	_, _, _, _, exp, err := generate(s.rotateUserID, s.rotateLastActive, s.rotateExpiresAt, s.rotateAuthenticatedAt)
 	if err != nil {
 		return err
 	}
