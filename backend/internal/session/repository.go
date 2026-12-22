@@ -377,8 +377,11 @@ func (r *Repository) revokeGeneration(ctx context.Context, userID string) error 
 }
 
 // RevokeOtherSessions revokes every active session for userID EXCEPT that of the
-// login currentLoginID. Used for "sign out all other devices".
+// login currentLoginID. Used for "sign out all other devices". If that login has no
+// active session any more it changes nothing and returns ErrNotFound: of two
+// sessions that sign each other out, one stays.
 func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, currentLoginID string) error {
+	window := r.activeWindow(ctx)
 	tx, err := r.db.Begin(ctx)
 	if err != nil {
 		return err
@@ -387,21 +390,42 @@ func (r *Repository) RevokeOtherSessions(ctx context.Context, userID, currentLog
 	if err := user.HoldAlone(ctx, tx, userID); err != nil {
 		return err
 	}
-	tag, err := tx.Exec(ctx, `
+	var active bool
+	if err := tx.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM sessions
+			WHERE user_id = $1 AND login_id = $2
+			  AND is_revoked = false
+			  AND expires_at > now()
+			  AND COALESCE(last_used_at, created_at) > now() - $3::interval
+		)
+	`, userID, currentLoginID, window).Scan(&active); err != nil {
+		return err
+	}
+	if !active {
+		return ErrNotFound
+	}
+	rows, err := tx.Query(ctx, `
 		UPDATE sessions SET is_revoked = true, last_used_at = now(), revoked_reason = 'revoke_others'
 		WHERE user_id = $1
 		  AND is_revoked = false
 		  AND expires_at > now()
 		  AND login_id <> $2
+		RETURNING login_id::text
 	`, userID, currentLoginID)
+	if err != nil {
+		return err
+	}
+	ended, err := pgx.CollectRows(rows, pgx.RowTo[string])
 	if err != nil {
 		return err
 	}
 	if err := tx.Commit(ctx); err != nil {
 		return err
 	}
-	if tag.RowsAffected() > 0 {
-		r.hub.BroadcastRevokedOthers(userID, currentLoginID)
+	// Only these: a login that began since then is not among the ended ones.
+	if len(ended) > 0 {
+		r.hub.BroadcastRevoked(userID, ended...)
 	}
 	return nil
 }

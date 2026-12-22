@@ -1,6 +1,7 @@
 package session
 
 import (
+	"reflect"
 	"testing"
 	"time"
 )
@@ -46,9 +47,9 @@ func TestEventHubBroadcastHelpers(t *testing.T) {
 		want Event
 	}{
 		{name: "change", send: func() { hub.Broadcast("u1") }, want: Event{Kind: "change"}},
-		{name: "revoked", send: func() { hub.BroadcastRevoked("u1", "login1") }, want: Event{Kind: "revoked", LoginID: "login1"}},
+		{name: "revoked", send: func() { hub.BroadcastRevoked("u1", "login1") }, want: Event{Kind: "revoked", LoginIDs: []string{"login1"}}},
 		{name: "revoked all", send: func() { hub.BroadcastRevokedAll("u1") }, want: Event{Kind: "revoked_all"}},
-		{name: "revoked others", send: func() { hub.BroadcastRevokedOthers("u1", "keep") }, want: Event{Kind: "revoked_others", LoginID: "keep"}},
+		{name: "several revoked", send: func() { hub.BroadcastRevoked("u1", "login1", "login2") }, want: Event{Kind: "revoked", LoginIDs: []string{"login1", "login2"}}},
 	}
 
 	for _, tt := range tests {
@@ -56,7 +57,7 @@ func TestEventHubBroadcastHelpers(t *testing.T) {
 			tt.send()
 			select {
 			case got := <-ch:
-				if got != tt.want {
+				if !reflect.DeepEqual(got, tt.want) {
 					t.Fatalf("event=%+v want=%+v", got, tt.want)
 				}
 			case <-time.After(time.Second):

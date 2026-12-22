@@ -240,7 +240,7 @@ func TestRevokeOthers_KeepsTheLoginOfTheAccessToken(t *testing.T) {
 	}
 }
 
-// A service token belongs to no login: nothing could be kept.
+// The route refuses service tokens before; the handler must not rely on that.
 func TestRevokeOthers_FailsWithoutALogin(t *testing.T) {
 	store := &fakeStore{}
 	h := NewHandler(store, NewEventHub())
@@ -261,18 +261,24 @@ func TestRevokeOthers_FailsWithoutALogin(t *testing.T) {
 }
 
 func TestRevokeOthers_StoreError(t *testing.T) {
-	store := &fakeStore{revokeOthersErr: errors.New("db down")}
-	h := NewHandler(store, NewEventHub())
+	for _, tt := range []struct {
+		name string
+		err  error
+		want int
+	}{
+		{"database down", errors.New("db down"), http.StatusInternalServerError},
+		{"own session has ended", ErrNotFound, http.StatusUnauthorized},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := NewHandler(&fakeStore{revokeOthersErr: tt.err}, NewEventHub())
+			rr := httptest.NewRecorder()
 
-	req := httptest.NewRequest(http.MethodDelete, "/api/v1/sessions", nil)
-	req = withClaims(req, "u1")
-	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "raw-refresh-token"})
-	rr := httptest.NewRecorder()
+			h.RevokeOthers(rr, withClaims(httptest.NewRequest(http.MethodDelete, "/api/v1/sessions", nil), "u1"))
 
-	h.RevokeOthers(rr, req)
-
-	if rr.Code != http.StatusInternalServerError {
-		t.Fatalf("status=%d want=%d body=%s", rr.Code, http.StatusInternalServerError, rr.Body.String())
+			if rr.Code != tt.want {
+				t.Fatalf("status=%d want=%d body=%s", rr.Code, tt.want, rr.Body.String())
+			}
+		})
 	}
 }
 
@@ -385,13 +391,13 @@ func TestEvents_RevokedOtherSessionSendsChange(t *testing.T) {
 	}
 }
 
-func TestEvents_RevokedOthersForKeeperSendsChange(t *testing.T) {
+func TestEvents_SeveralOtherSessionsRevokedSendsChange(t *testing.T) {
 	hub := NewEventHub()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/events", nil)
 	req = withClaims(req, "u1")
 	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "raw-refresh-token"})
 	body := runEventStream(t, req, hub, func(rr *httptest.ResponseRecorder, cancel context.CancelFunc) {
-		hub.BroadcastRevokedOthers("u1", "login1")
+		hub.BroadcastRevoked("u1", "someone-else", "another")
 		deadline := time.Now().Add(time.Second)
 		for time.Now().Before(deadline) {
 			if strings.Contains(rr.Body.String(), "data: change") {
@@ -407,13 +413,13 @@ func TestEvents_RevokedOthersForKeeperSendsChange(t *testing.T) {
 	}
 }
 
-func TestEvents_RevokedOthersForRevokedSessionEndsStream(t *testing.T) {
+func TestEvents_OneOfSeveralRevokedSessionsEndsStream(t *testing.T) {
 	hub := NewEventHub()
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/events", nil)
 	req = withClaims(req, "u1")
 	req.AddCookie(&http.Cookie{Name: "refresh_token", Value: "raw-refresh-token"})
 	body := runEventStream(t, req, hub, func(_ *httptest.ResponseRecorder, _ context.CancelFunc) {
-		hub.BroadcastRevokedOthers("u1", "different-session")
+		hub.BroadcastRevoked("u1", "someone-else", "login1")
 	})
 
 	if !strings.Contains(body, "data: revoked") {

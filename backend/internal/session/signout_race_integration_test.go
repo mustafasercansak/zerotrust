@@ -439,7 +439,11 @@ func TestRotateSession_SignOutDuringTheRotation(t *testing.T) {
 func TestCreate_DoesNotBlockWithOtherChangesOfSeveralSessions(t *testing.T) {
 	for name, change := range map[string]func(e *raceEnv, currentLogin string) error{
 		"sign out the others": func(e *raceEnv, currentLogin string) error {
-			return e.sessions.RevokeOtherSessions(e.ctx, e.user.ID, currentLogin)
+			// The login comes first and ends the session that asks.
+			if err := e.sessions.RevokeOtherSessions(e.ctx, e.user.ID, currentLogin); !errors.Is(err, session.ErrNotFound) {
+				return fmt.Errorf("err=%v want ErrNotFound", err)
+			}
+			return nil
 		},
 		"end abandoned logins": func(e *raceEnv, _ string) error {
 			_, err := e.sessions.RevokeStaleInitialSessions(e.ctx)
@@ -652,6 +656,96 @@ func TestRefreshedSession_IsKeptWhenTheOthersAreSignedOutMeanwhile(t *testing.T)
 	}
 	l.checkActive("own session", l.newTokenHash, true)
 	l.checkActive("other session", l.other.TokenHash, false)
+}
+
+// Two sessions sign each other out at the same moment: only the first one may.
+func TestRevokeOtherSessions_OneOfTwoStays(t *testing.T) {
+	l := newRefreshedLogin(t)
+	hold, err := l.db.Begin(l.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Rollback(l.ctx) //nolint:errcheck
+	if _, err := hold.Exec(l.ctx, `SELECT 1 FROM users WHERE id = $1 FOR UPDATE`, l.user.ID); err != nil {
+		t.Fatal(err)
+	}
+	logins := []auth.NewSession{l.login, l.other}
+	results := []chan error{make(chan error, 1), make(chan error, 1)}
+	for i, s := range logins {
+		go func() { results[i] <- l.sessions.RevokeOtherSessions(l.ctx, l.user.ID, s.LoginID) }()
+	}
+	testdb.WaitForLocks(t, l.db, 2)
+	if err := hold.Commit(l.ctx); err != nil {
+		t.Fatal(err)
+	}
+	succeeded := 0
+	for i, s := range logins {
+		err := <-results[i]
+		if err == nil {
+			succeeded++
+		} else if !errors.Is(err, session.ErrNotFound) {
+			t.Errorf("sign out the others: %v", err)
+		}
+		l.checkActive(s.UserAgent, s.TokenHash, err == nil)
+	}
+	if succeeded != 1 {
+		t.Errorf("%d of 2 requests succeeded, want 1", succeeded)
+	}
+}
+
+// A session that has ended, in whichever way, cannot end the others.
+func TestRevokeOtherSessions_NeedsAnActiveSession(t *testing.T) {
+	for name, end := range map[string]string{
+		"signed out": `UPDATE sessions SET is_revoked = true WHERE refresh_token_hash = $1`,
+		"expired":    `UPDATE sessions SET expires_at = now() WHERE refresh_token_hash = $1`,
+		"idle":       `UPDATE sessions SET last_used_at = now() - interval '6 minutes' WHERE refresh_token_hash = $1`,
+		"cleaned up": `DELETE FROM sessions WHERE refresh_token_hash = $1`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			l := newRefreshedLogin(t)
+			if _, err := l.db.Exec(l.ctx, end, l.login.TokenHash); err != nil {
+				t.Fatal(err)
+			}
+			if res := l.send(http.MethodDelete, "/sessions", l.oldToken); res.StatusCode != http.StatusUnauthorized {
+				t.Errorf("status=%d want 401", res.StatusCode)
+			}
+			l.checkActive("other session", l.other.TokenHash, true)
+		})
+	}
+}
+
+// The event is sent after the commit. A login that began in between was not ended
+// and must not be told so: its browser would sign it out.
+func TestRevokeOtherSessions_SparesALoginThatBeganMeanwhile(t *testing.T) {
+	l := newRefreshedLogin(t)
+	current := l.login
+	l.login = l.other // the streams below belong to l.login
+	nextOfEnded := l.events("")
+	events, unsubscribe := l.hub.Subscribe(l.user.ID)
+	defer unsubscribe()
+	if err := l.sessions.RevokeOtherSessions(l.ctx, l.user.ID, current.LoginID); err != nil {
+		t.Fatalf("sign out the others: %v", err)
+	}
+	if got := nextOfEnded(); got != "revoked" {
+		t.Errorf("stream of the ended session: %q want revoked", got)
+	}
+	var event session.Event
+	select {
+	case event = <-events:
+	case <-time.After(5 * time.Second):
+		t.Fatal("no event")
+	}
+
+	l.login = testLogin(l.user.ID, hashRefreshToken(uuid.NewString()), "127.0.0.1", "late", nil, time.Now().Add(time.Hour))
+	if err := l.sessions.Create(l.ctx, l.login); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	nextOfLate := l.events("")
+	l.hub.BroadcastEvent(l.user.ID, event)
+	if got := nextOfLate(); got != "change" {
+		t.Errorf("stream of the later login: %q want change", got)
+	}
+	l.checkActive("later login", l.login.TokenHash, true)
 }
 
 func TestRefreshedSession_IsTheCurrentOneInTheList(t *testing.T) {

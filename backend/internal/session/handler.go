@@ -3,8 +3,10 @@ package session
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -149,19 +151,8 @@ func (h *Handler) Events(w http.ResponseWriter, r *http.Request) {
 				fmt.Fprintf(w, "data: revoked\n\n")
 				flusher.Flush()
 				return
-			case "revoked_others":
-				if event.LoginID == claims.LoginID {
-					// This is the session that triggered "revoke others" — it's kept.
-					fmt.Fprintf(w, "data: change\n\n")
-					flusher.Flush()
-				} else {
-					// This session was among the revoked ones.
-					fmt.Fprintf(w, "data: revoked\n\n")
-					flusher.Flush()
-					return
-				}
 			case "revoked":
-				if event.LoginID == claims.LoginID {
+				if slices.Contains(event.LoginIDs, claims.LoginID) {
 					fmt.Fprintf(w, "data: revoked\n\n")
 					flusher.Flush()
 					return
@@ -189,6 +180,10 @@ func (h *Handler) RevokeOthers(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.repo.RevokeOtherSessions(r.Context(), claims.UserID, claims.LoginID); err != nil {
+		if errors.Is(err, ErrNotFound) { // the caller's own session has ended meanwhile
+			writeSessionError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 		writeSessionError(w, http.StatusInternalServerError, "internal_error")
 		return
 	}

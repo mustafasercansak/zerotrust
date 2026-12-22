@@ -465,13 +465,13 @@ List the current user's active sessions. `is_current` marks the session of the l
 
 ### `GET /api/v1/sessions/events`
 
-Server-Sent Events stream. Emits a `revoked` event when any of the user's sessions is revoked, allowing the UI to force a re-login in real time. In addition, the stream emits a terminal `data: expired` when the authenticating access token expires and `data: revoked` when its JTI is blocklisted (e.g. after logout), then closes.
+Server-Sent Events stream. Emits `data: revoked` when the session of this stream is revoked, allowing the UI to force a re-login in real time, and `data: change` when another session of the user begins or ends. In addition, the stream emits a terminal `data: expired` when the authenticating access token expires and `data: revoked` when its JTI is blocklisted (e.g. after logout), then closes.
 
 ### `DELETE /api/v1/sessions`
 
 Revoke all sessions except the current one, which is the session of the login that the access token belongs to.
 
-**Response `204 No Content`**. `invalid_request` (400) when the token belongs to no login, as for service accounts.
+**Response `204 No Content`**. `unauthorized` (401) when the current session has ended in the meantime, for example because another session signed it out at the same moment; nothing is revoked then. `invalid_request` (400) when a user token names no login. Service accounts are refused with 403, as on all session endpoints.
 
 ### `DELETE /api/v1/sessions/{id}`
 
