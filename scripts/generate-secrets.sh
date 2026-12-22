@@ -88,7 +88,10 @@ case "$JWT_SIGNING_ALG" in
     die "Unsupported JWT_SIGNING_ALG '$JWT_SIGNING_ALG' (supported: EdDSA, ES256, RS256)"
     ;;
 esac
-chmod 600 "$JWT_KEY_FILE"
+# Compose mounts the key with its mode, and the backend does not run as root. The
+# directory keeps other users of this host away from it.
+chmod 700 "$SECRETS_DIR"
+chmod 644 "$JWT_KEY_FILE"
 log "$JWT_SIGNING_ALG private key: secrets/jwt_primary.pem"
 
 # Extract public key as well (can be used by services for verification)
@@ -157,7 +160,7 @@ echo ""
 echo -e "${BOLD}Generated files:${NC}"
 echo -e "  ${GREEN}infra/.env${NC}                 → docker-compose variable substitution"
 echo -e "  ${GREEN}infra/.env.admin${NC}           → admin credentials (env_file)"
-echo -e "  ${GREEN}secrets/jwt_primary.pem${NC}    → JWT signing private key (chmod 600)"
+echo -e "  ${GREEN}secrets/jwt_primary.pem${NC}    → JWT signing private key (directory chmod 700)"
 echo -e "  ${GREEN}secrets/jwt_public.pem${NC}     → JWT public key (for verifying services)"
 echo ""
 echo -e "${BOLD}Next step:${NC}"

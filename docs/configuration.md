@@ -62,7 +62,14 @@ openssl genpkey -algorithm ed25519 -out secrets/jwt_primary.pem
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out secrets/jwt_primary.pem
 # RS256
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out secrets/jwt_primary.pem
+
+# Compose mounts the key with its mode, and the backend runs as an unprivileged user.
+# The closed directory keeps other users of the host away from the key.
+chmod 700 secrets
+chmod 644 secrets/jwt_primary.pem
 ```
+
+`make secrets` and `make jwt-key` set these modes on a key they create. A key that exists already keeps its mode; if the backend stops with `JWT key load failed: ... permission denied`, run the two `chmod` commands.
 
 ---
 

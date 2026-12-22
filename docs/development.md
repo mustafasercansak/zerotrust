@@ -241,7 +241,7 @@ htpasswd -bnBC 12 "" 'YourAdminPassword' | tr -d ':\n'
 make up-prod
 ```
 
-The production compose adds nginx as a reverse proxy with TLS termination. The backend and frontend containers are on an internal bridge network (`192.168.200.0/28`) and are not directly reachable from the host. nginx sends `/api/`, `/.well-known/`, `/health` and the OIDC endpoints under `/oauth2/` to the backend; everything else, including the `/oauth2/consent` page, goes to the frontend container on port 80.
+The production compose adds nginx as a reverse proxy with TLS termination. The backend and frontend containers are on an internal bridge network (`192.168.200.0/28`) and are not directly reachable from the host. nginx has the fixed address `192.168.200.2`, the only proxy the backend trusts; the other containers get addresses from `192.168.200.8/29`. nginx sends `/api/`, `/.well-known/`, `/health` and the OIDC endpoints under `/oauth2/` to the backend; everything else, including the `/oauth2/consent` page, goes to the frontend container on port 80.
 
 Set `PUBLIC_ORIGIN` (for example `https://auth.example.com`) and `SMTP_HOST` in `infra/.env` first: the production compose turns `DEV_MODE` off, and the backend then refuses to start without a mail server. Without `PUBLIC_ORIGIN` compose stops before it starts anything.
 

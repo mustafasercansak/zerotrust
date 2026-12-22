@@ -3,6 +3,7 @@ package main
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"regexp"
 	"strings"
 	"testing"
@@ -103,6 +104,37 @@ func TestDeployment_ProfilePicturesArePersistentAndWritable(t *testing.T) {
 	}
 	if !strings.Contains(readDeploymentFile(t, composeBase), "- avatar_data:/app/uploads") {
 		t.Error("docker-compose.yml has no volume for /app/uploads")
+	}
+}
+
+// The backend runs as an unprivileged user and gets the key with the mode it has on
+// the host. A key only its owner can read stops the start.
+func TestDeployment_ServiceUserCanReadTheSigningKey(t *testing.T) {
+	for path, key := range map[string]string{"../../../scripts/generate-secrets.sh": "$JWT_KEY_FILE", "../../../infra/scripts/gen-jwt-key.sh": "$KEY_FILE"} {
+		script := readDeploymentFile(t, path)
+		if !strings.Contains(script, `chmod 644 "`+key+`"`) {
+			t.Errorf("%s does not make the key readable for the service user", path)
+		}
+		if !strings.Contains(script, `chmod 700 "$SECRETS_DIR"`) {
+			t.Errorf("%s does not close the directory of the key to other users", path)
+		}
+	}
+}
+
+// nginx starts last and has a fixed address, because the backend trusts exactly
+// that one. Docker must not have given it to another container by then.
+func TestDeployment_NginxAddressIsNotHandedOut(t *testing.T) {
+	compose := readDeploymentFile(t, composeProd)
+	address := regexp.MustCompile(`ipv4_address: (\S+)`).FindStringSubmatch(compose)
+	dynamic := regexp.MustCompile(`ip_range: (\S+)`).FindStringSubmatch(compose)
+	if address == nil || dynamic == nil {
+		t.Fatalf("fixed address=%v range of the other containers=%v", address, dynamic)
+	}
+	if netip.MustParsePrefix(dynamic[1]).Contains(netip.MustParseAddr(address[1])) {
+		t.Errorf("%s is in %s", address[1], dynamic[1])
+	}
+	if !strings.Contains(compose, `TRUSTED_PROXIES: "`+address[1]+`/32"`) {
+		t.Error("the backend trusts another address than that of nginx")
 	}
 }
 

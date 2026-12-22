@@ -5,7 +5,8 @@
 #   1. Place TLS certificates in infra/certs/server.crt and infra/certs/server.key
 #      (see scripts/gen-selfsigned-cert.sh for a test cert, or use your real CA cert)
 #   2. Place Ed25519 private key in secrets/jwt_primary.pem
-#      (openssl genpkey -algorithm ed25519 -out secrets/jwt_primary.pem)
+#      (make jwt-key; with your own key: chmod 700 secrets && chmod 644 secrets/jwt_primary.pem,
+#      because the backend runs as an unprivileged user and must be able to read it)
 #   3. Set INITIAL_ADMIN_PASSWORD_HASH in .env.admin
 #   4. Set PUBLIC_ORIGIN (https://your-host) and SMTP_HOST in .env; the backend
 #      refuses to start in production without a mail server
@@ -82,6 +83,9 @@ networks:
     ipam:
       config:
         - subnet: 192.168.200.0/28
+          gateway: 192.168.200.1
+          # The other containers start before nginx; they must not get its address.
+          ip_range: 192.168.200.8/29
 
 secrets:
   jwt_primary:
